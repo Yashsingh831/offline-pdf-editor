@@ -189,6 +189,7 @@ def _draw(page, origin, text, font, size, color):
         if word:
             writer.append((x, origin.y), word, font=font, fontsize=size)
         x += font.text_length(word + " ", size)
+    page.wrap_contents()  # write_text, unlike insert_text, keeps any scaling the page's own code leaves behind
     writer.write_text(page, color=pymupdf.sRGB_to_pdf(color) if isinstance(color, int) else color)
 
 
@@ -843,6 +844,7 @@ class Editor:
                     writer.append(unit.origin, unit.text, font=font, fontsize=size)
                 self.ocr.pop(page.number, None)
                 if writer.text_rect:
+                    page.wrap_contents()
                     writer.write_text(page, render_mode=3)
                     pages += 1
             if not pages:
@@ -1044,6 +1046,7 @@ class Editor:
                 middle = pymupdf.Point(w / 2, h / 2)
                 writer = pymupdf.TextWriter(page.rect)
                 writer.append((w / 2 - font.text_length(text, size) / 2, h / 2 + size * 0.35), text, font=font, fontsize=size)
+                page.wrap_contents()
                 writer.write_text(page, color=color, opacity=0.25,
                                   morph=(middle, pymupdf.Matrix(math.degrees(math.atan2(h, w)))))
                 # Keep it apart from the page's own text, so that text can still be edited.

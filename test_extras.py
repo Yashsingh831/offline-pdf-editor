@@ -121,6 +121,43 @@ def test_watermark(tmp_path):
         ed.watermark("  ", RED)
 
 
+@pytest.mark.parametrize("unclosed", [b"q ", b""])
+@pytest.mark.parametrize("tool", ["watermark", "add text", "edit", "rewrite", "search"])
+def test_text_lands_right_on_a_page_that_leaves_its_scale_changed(tmp_path, tool, unclosed):
+    def build(doc, page):
+        if tool == "search":
+            picture = pymupdf.open()
+            picture.new_page().insert_text((72, 100), "Hello there", fontsize=20)
+            page.insert_image(page.rect, pixmap=picture[0].get_pixmap(dpi=150))
+        else:
+            page.insert_text((72, 100), "Hello there", fontsize=20)
+        page.clean_contents()
+        own = page.get_contents()[0]
+        flip, back = b".24 0 0 -.24 0 842 cm ", b"4.1666667 0 0 -4.1666667 0 3508.3333 cm "
+        doc.update_stream(own, unclosed + flip + b"q " + back + doc.xref_stream(own) + b" Q")
+    ed = start(tmp_path, build)
+    if tool == "watermark":
+        ed.watermark("DRAFT", RED)
+    elif tool == "add text":
+        ed.add_text(0, pymupdf.Point(72, 300), "Added")
+    elif tool == "edit":
+        ed.replace(0, [(ed.units(0)[0], "Goodbye")])
+    elif tool == "rewrite":
+        ed.rewrite(0, ed.paragraphs(0)[0], "Rewritten")
+    else:
+        assert ed.make_searchable() == (1, 0)
+    page = saved(ed, tmp_path)[0]
+    if tool == "watermark":
+        line = next(l for b in page.get_text("dict")["blocks"] for l in b["lines"] if abs(l["dir"][0]) < 0.99)
+        box = pymupdf.Rect(line["bbox"])
+        assert line["dir"][1] < 0 and box.width > 400
+        assert close((box.tl + box.br) / 2, (page.rect.width / 2, page.rect.height / 2), 25)
+    else:
+        word = {"add text": "Added", "edit": "Goodbye", "rewrite": "Rewritten", "search": "Hello"}[tool]
+        box, = page.search_for(word)
+        assert abs(box.x0 - 72) < (10 if tool == "search" else 4) and abs((box.y0 + box.y1) / 2 - (300 if tool == "add text" else 94)) < 8
+
+
 def test_watermark_on_many_pages_stays_small(tmp_path):
     def build(doc, page):
         for _ in range(99):
