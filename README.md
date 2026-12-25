@@ -42,4 +42,6 @@ Needs Windows and Python 3.11.
 
 ## Licence
 
+Copyright (C) 2026 Yashsingh831. If you share this app or a changed version of it, keep this notice, say what you changed, and share your source code under the same licence.
+
 GNU Affero General Public License v3.0, see [LICENSE](LICENSE). It is built on [PyMuPDF](https://github.com/pymupdf/PyMuPDF) (AGPL-3.0) and [PyWinRT](https://github.com/pywinrt/pywinrt) (MIT), and packaged with [PyInstaller](https://pyinstaller.org).

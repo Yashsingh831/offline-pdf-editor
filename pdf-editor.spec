@@ -1,3 +1,5 @@
+# Copyright (C) 2026 Yashsingh831
+# SPDX-License-Identifier: AGPL-3.0-only
 # Build recipe: pyinstaller --noconfirm pdf-editor.spec
 from PyInstaller.utils.hooks import collect_all
 

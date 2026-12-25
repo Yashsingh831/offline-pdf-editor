@@ -1,3 +1,5 @@
+# Copyright (C) 2026 Yashsingh831
+# SPDX-License-Identifier: AGPL-3.0-only
 """The PDF Editor window."""
 import contextlib
 import ctypes

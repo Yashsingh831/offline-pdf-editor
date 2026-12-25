@@ -1,3 +1,5 @@
+# Copyright (C) 2026 Yashsingh831
+# SPDX-License-Identifier: AGPL-3.0-only
 """Works out which totals follow from a changed number. It only suggests; nothing is applied here.
 
 A total is suggested only if the same sum gave the right answer before the change.

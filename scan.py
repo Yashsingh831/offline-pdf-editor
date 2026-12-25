@@ -1,3 +1,5 @@
+# Copyright (C) 2026 Yashsingh831
+# SPDX-License-Identifier: AGPL-3.0-only
 """Reads text from a picture with the recogniser built into Windows (offline)."""
 import asyncio
 from concurrent.futures import ThreadPoolExecutor
