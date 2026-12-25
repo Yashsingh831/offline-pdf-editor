@@ -306,3 +306,27 @@ def test_comment_on_a_sideways_page_stays_beside_its_words(tmp_path):
     note, word = next(page.annots()), page.get_text("words")[0]
     corner = note.rect.tl
     assert note.info["content"] == "note" and abs(corner - pymupdf.Rect(word[:4]).tl) < 25
+
+
+def test_form_settings_kept_in_their_own_object(tmp_path):
+    """As most form programs write them: the form, and a field above the boxes, are separate objects."""
+    doc = pymupdf.open(make(tmp_path / "a.pdf", "A", 2))
+    boxes = [next(doc[i].widgets()).xref for i in (0, 1)]
+    form, parent, xfa = (doc.get_new_xref() for _ in range(3))
+    doc.update_object(parent, f"<</FT/Tx/T(top)/V(TOPVALUE)/Kids[{boxes[0]} 0 R]>>")
+    for key in ("T", "V", "FT"):
+        doc.xref_set_key(boxes[0], key, "null")
+    doc.xref_set_key(boxes[0], "Parent", f"{parent} 0 R")
+    doc.update_object(xfa, "<<>>")
+    doc.update_stream(xfa, b"<n>TOPVALUE</n>")
+    doc.update_object(form, f"<</Fields[{parent} 0 R {boxes[1]} 0 R]/XFA {xfa} 0 R/DA(/Helv 0 Tf 0 g)>>")
+    doc.xref_set_key(doc.pdf_catalog(), "AcroForm", f"{form} 0 R")
+    doc.save(tmp_path / "f.pdf")
+    ed = Editor(tmp_path / "f.pdf")
+    ed.black_out(0, pymupdf.Rect(60, 190, 210, 230))
+    ed.save(tmp_path / "o.pdf")
+    out = pymupdf.open(tmp_path / "o.pdf")
+    assert b"TOPVALUE" not in everything(out) and next(out[1].widgets()).field_value == "Asecret1"
+    ed.undo()
+    ed.arrange([1])
+    assert next(ed.doc[0].widgets()).field_value == "Asecret1"

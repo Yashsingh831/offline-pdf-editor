@@ -30,6 +30,7 @@ def app(root, tmp_path, monkeypatch):
     doc.save(tmp_path / "in.pdf")
     errors = []
     root.report_callback_exception = lambda *error: errors.append(error)  # tkinter only prints these
+    root.deiconify()  # clicks cannot land if someone minimised the window during an earlier test
     app = App(root)
     app.open(str(tmp_path / "in.pdf"))
     root.update()
@@ -85,7 +86,9 @@ def test_totals_need_a_yes(app, agree, count):
 
 def test_totals_window(app):
     def press():
-        dialog = next(w for w in app.root.winfo_children() if isinstance(w, tk.Toplevel))
+        dialog = next((w for w in app.root.winfo_children() if isinstance(w, tk.Toplevel)), None)
+        if not dialog:
+            return app.root.after(100, press)
         dialog.focus_force()
         dialog.event_generate("<Return>")
     app.root.after(300, press)
@@ -324,7 +327,9 @@ def test_picture_by_pull(app, tmp_path, monkeypatch):
     pull(app, (400, 400), (300, 350))  # dragged backwards
     box, = app.editor.doc[0].get_image_info()
     assert box["bbox"][0] >= 298 and box["bbox"][2] <= 402
+    assert app.mode.get() == "move" and app.hot is not None  # ready to be put in place
     monkeypatch.setattr(window.filedialog, "askopenfilename", lambda **k: "")
+    use(app, "picture")
     pull(app, (100, 400), (200, 450))
     assert len(app.editor.doc[0].get_image_info()) == 1
 
@@ -339,3 +344,81 @@ def test_black_out_by_pull(app, monkeypatch):
     assert "John" not in page_text(app) and "Work" in page_text(app) and warned == []
     pull(app, (390, 188), (500, 206))
     assert page_text(app).count("1,250.00") == 1 and "page 1" in warned[0]
+
+
+def test_move_resize_replace_delete_a_picture(app, tmp_path, monkeypatch):
+    pymupdf.Pixmap(pymupdf.csRGB, pymupdf.IRect(0, 0, 40, 20), False).save(tmp_path / "p.png")
+    monkeypatch.setattr(window.filedialog, "askopenfilename", lambda **k: str(tmp_path / "p.png"))
+    app.editor.add_picture(0, tmp_path / "p.png", pymupdf.Rect(100, 300, 200, 350))
+    use(app, "move")
+
+    def box():
+        return [round(v) for v in app.editor.doc[0].get_image_info()[0]["bbox"]]
+    pull(app, (150, 325), (250, 345))
+    assert all(abs(a - b) <= 2 for a, b in zip(box(), [200, 320, 300, 370])) and app.hot is not None
+    x, y = app.hot.rect.br
+    pull(app, (x, y), (x + 100, y + 20))
+    left, top, right, bottom = box()
+    assert abs(right - 400) <= 3 and abs((right - left) - 2 * (bottom - top)) <= 2  # twice as wide as high, still
+    x, y = (left + right) / 2, (top + bottom) / 2
+    pull(app, (x, y), (x, y))
+    app._replace_picture()
+    assert len(app.editor.doc[0].get_image_info()) == 1 and app.hot is not None
+    app.canvas.focus_force()
+    app.canvas.event_generate("<Delete>")
+    app.root.update()
+    assert app.editor.doc[0].get_image_info() == [] and app.editor.doc.page_count == 2
+
+
+@pytest.mark.parametrize("shape", ["Pen", "Line", "Arrow", "Box", "Circle"])
+def test_draw_and_click_to_remove(app, shape):
+    app.shape.set(shape)
+    use(app, "draw")
+    pull(app, (200, 300), (300, 360))
+    assert len(app.targets) == 1 and not app.canvas.find_withtag("pull")
+    pull(app, (250, 330), (250, 330))
+    assert app.targets == []
+
+
+def test_watermark_and_numbers(app, monkeypatch):
+    asked = []
+    monkeypatch.setattr(app, "_form", lambda title, rows, yes: asked.append(title) or [r[1] for r in rows])
+    app.buttons["watermark"].invoke()
+    app.buttons["number"].invoke()
+    assert asked == ["Watermark", "Page numbers"]
+    assert all("DRAFT" in p.get_text() for p in app.editor.doc) and app.editor.doc[1].search_for("2")
+    warned = []
+    monkeypatch.setattr(window.messagebox, "showwarning", lambda *a, **k: warned.append(a[1]))
+    monkeypatch.setattr(app, "_form", lambda *a: ["1", "Bottom centre", "two"])
+    app.buttons["number"].invoke()
+    assert "whole number" in warned[0]
+
+
+def test_form_returns_what_was_chosen(app):
+    def fill():
+        form = next((c for c in app.root.winfo_children() if isinstance(c, tk.Toplevel)), None)
+        if not form:
+            return app.root.after(100, fill)
+        frame = form.winfo_children()[0]
+        next(b for row in frame.winfo_children() for b in row.winfo_children() if b["text"] == "Add").invoke()
+    app.root.after(200, fill)
+    assert app._form("Test", [("Words", "DRAFT", None), ("Colour", "Grey", ["Grey", "Red"])], "Add") == ["DRAFT", "Grey"]
+
+
+def test_a_picture_cannot_be_stretched_off_the_page(app, tmp_path):
+    pymupdf.Pixmap(pymupdf.csRGB, pymupdf.IRect(0, 0, 40, 20), False).save(tmp_path / "p.png")
+    app.editor.add_picture(0, tmp_path / "p.png", pymupdf.Rect(400, 300, 500, 350))
+    use(app, "move")
+    pull(app, (450, 325), (450, 325))
+    pull(app, app.hot.rect.br, (590, 800))
+    assert app.hot.rect in app.editor.doc[0].rect + (-1, -1, 1, 1) and app.hot.rect.width > 150
+
+
+def test_the_new_picture_is_chosen_not_an_older_twin(app, tmp_path, monkeypatch):
+    pymupdf.Pixmap(pymupdf.csRGB, pymupdf.IRect(0, 0, 40, 20), False).save(tmp_path / "p.png")
+    for y in (300, 500):
+        app.editor.add_picture(0, tmp_path / "p.png", pymupdf.Rect(100, y, 200, y + 50))
+    monkeypatch.setattr(window.filedialog, "askopenfilename", lambda **k: str(tmp_path / "p.png"))
+    use(app, "picture")
+    pull(app, (300, 400), (400, 450))
+    assert abs(app.hot.rect.x0 - 300) < 3 and abs(app.hot.rect.y0 - 400) < 3

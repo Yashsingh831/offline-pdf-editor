@@ -11,7 +11,7 @@ from tkinter import filedialog, messagebox, simpledialog, ttk
 import pymupdf
 
 import totals
-from editor import Editor, Field, Mark, NeedsPassword, Paragraph, PdfError
+from editor import DRAWINGS, Editor, Field, Mark, NeedsPassword, Paragraph, PdfError, Picture
 
 MARGIN = 12
 HINTS = {
@@ -21,9 +21,15 @@ HINTS = {
     "highlight": "Drag across text to highlight it. Click a highlight to remove it.",
     "comment": "Click where the comment belongs, or click a comment to change it. Ctrl+Enter applies, empty deletes.",
     "picture": "Click to place a picture or an image of your signature, or drag a box for its size.",
+    "draw": "Choose a shape and colour, then drag on the page. Click a drawing to remove it.",
+    "move": "Drag a picture to move it, or its corner square to resize it. Double-click replaces it, Delete removes it.",
     "black": "Drag a box over private details. What is under it is removed from your copy, not just covered.",
 }
-DRAGGED = ("highlight", "picture", "black")
+DRAGGED = ("highlight", "picture", "black", "draw")
+COLOURS = {"Red": (0.85, 0.1, 0.1), "Blue": (0.1, 0.3, 0.85), "Green": (0.1, 0.55, 0.2), "Black": (0, 0, 0),
+           "Grey": (0.5, 0.5, 0.5)}
+NUMBERS = {"1": "{n}", "Page 1": "Page {n}", "Page 1 of 9": "Page {n} of {all}"}
+GRIP = 7  # half the size of the square that resizes a picture
 
 
 class App:
@@ -40,6 +46,8 @@ class App:
         self.thumbs = {}  # page number: its small picture in the page list
         self.drag = None  # (where the press began, are pages being dragged)
         self.start = None  # where a drag on the page began
+        self.path = []  # the points of a pen drawing
+        self.resizing = False
         self.mode = tk.StringVar(value="edit")
         self.status = tk.StringVar(value="Open a PDF to start.")
         self._build()
@@ -70,8 +78,8 @@ class App:
         button("save", "Save copy", self.save)
         gap()
         for tool in [("edit", "Edit text"), ("paragraph", "Paragraph"), ("add", "Add text"), None,
-                            ("highlight", "Highlight"), ("comment", "Comment"), ("picture", "Picture"),
-                            ("black", "Black out"), None]:
+                            ("highlight", "Highlight"), ("comment", "Comment"), ("black", "Black out"), None,
+                            ("picture", "Add picture"), ("move", "Move picture"), None, ("draw", "Draw")]:
             if tool is None:
                 gap(tools)
                 continue
@@ -79,6 +87,13 @@ class App:
             self.buttons[value] = ttk.Radiobutton(
                 tools, text=text, value=value, variable=self.mode, command=self._mode_changed, style="Toolbutton")
             self.buttons[value].pack(side="left", padx=2)
+        self.shape, self.colour = tk.StringVar(value="Pen"), tk.StringVar(value="Red")
+        for name, var, values in [("shape", self.shape, ["Pen", "Line", "Arrow", "Box", "Circle"]),
+                                  ("colour", self.colour, list(COLOURS))]:
+            self.buttons[name] = box = ttk.Combobox(tools, textvariable=var, values=values, width=6, state="readonly")
+            box.pack(side="left", padx=2)
+            box.bind("<<ComboboxSelected>>", lambda e: self.buttons["draw"].invoke())
+        gap(tools)
         button("scan", "Read this scan", self.read_scan, bar=tools)
         button("back", "<", lambda: self.turn(-1), 3)
         self.place = ttk.Label(bar, width=10, anchor="center")
@@ -109,6 +124,8 @@ class App:
         c.bind("<MouseWheel>", lambda e: c.yview_scroll(-e.delta // 120 * 2, "units"))
         c.bind("<Shift-MouseWheel>", lambda e: c.xview_scroll(-e.delta // 120 * 2, "units"))
         c.bind("<Control-MouseWheel>", lambda e: self.set_zoom(self.zoom * (1.1 if e.delta > 0 else 1 / 1.1)))
+        c.bind("<Double-Button-1>", lambda e: self._replace_picture() if self.mode.get() == "move" else self._click(e))
+        c.bind("<Delete>", self._delete_picture)
         c.bind("<Down>", lambda e: self._step(1))
         c.bind("<Up>", lambda e: self._step(-1))
         c.bind("<Return>", lambda e: self.hot is not None and self._edit(self.hot))
@@ -126,7 +143,8 @@ class App:
         tools.pack(side="bottom", fill="x", pady=(6, 0))
         for i, (name, text, command) in enumerate([
             ("add_pdf", "Add PDF", self.add_pdf), ("rotate", "Rotate", self.rotate_pages),
-            ("delete", "Delete", self.delete_pages), ("extract", "Extract", self.extract_pages)]):
+            ("delete", "Delete", self.delete_pages), ("extract", "Extract", self.extract_pages),
+            ("watermark", "Watermark", self.add_watermark), ("number", "Page numbers", self.add_numbers)]):
             self.buttons[name] = ttk.Button(tools, text=text, command=command)
             self.buttons[name].grid(row=i // 2, column=i % 2, sticky="ew", padx=1, pady=1)
         tools.columnconfigure((0, 1), weight=1)
@@ -301,6 +319,63 @@ class App:
 
         self._change_pages(add, "Added after the page you had chosen. Drag pages to move them.")
 
+    def add_watermark(self):
+        if not self.editor or not self.finish():
+            return
+        answer = self._form("Watermark", [("Words", "DRAFT", None), ("Colour", "Grey", list(COLOURS))], "Add to every page")
+        if answer:
+            words, colour = answer
+            self._change_pages(lambda: (self.editor.watermark(words, COLOURS[colour]), ([self.page], ""))[1],
+                               "Added to every page. Press Undo to go back.")
+
+    def add_numbers(self):
+        if not self.editor or not self.finish():
+            return
+        places = [f"{a} {b}" for a in ("Bottom", "Top") for b in ("centre", "right", "left")]
+        answer = self._form("Page numbers", [("Style", "1", list(NUMBERS)), ("Place", places[0], places),
+                                             ("First number", "1", None)], "Add to every page")
+        if not answer:
+            return
+        style, place, first = answer
+        if not (first.strip().isascii() and first.strip().isdigit()):
+            messagebox.showwarning("PDF Editor", "The first number must be a whole number, such as 1.", parent=self.root)
+            return
+        self._change_pages(
+            lambda: ([self.page], self.editor.number_pages(NUMBERS[style], place.lower(), int(first))),
+            "Added to every page. Press Undo to go back. If you reorder pages later, the numbers do not follow.")
+
+    def _form(self, title, rows, yes):
+        """Ask for a few values. rows are (label, value, choices or None). Returns the values, or None."""
+        window = tk.Toplevel(self.root)
+        window.title(title)
+        window.transient(self.root)
+        window.resizable(False, False)
+        frame = ttk.Frame(window, padding=16)
+        frame.pack()
+        boxes, answer = [], []
+        for i, (label, value, choices) in enumerate(rows):
+            ttk.Label(frame, text=label).grid(row=i, column=0, sticky="w", padx=(0, 12), pady=4)
+            box = ttk.Combobox(frame, values=choices, state="readonly") if choices else ttk.Entry(frame, width=23)
+            box.set(value) if choices else box.insert(0, value)
+            box.grid(row=i, column=1, sticky="ew", pady=4)
+            boxes.append(box)
+
+        def done(event=None):
+            answer.extend(b.get() for b in boxes)
+            window.destroy()
+
+        row = ttk.Frame(frame)
+        row.grid(row=len(rows), column=0, columnspan=2, sticky="e", pady=(12, 0))
+        ttk.Button(row, text=yes, command=done).pack(side="left", padx=4)
+        ttk.Button(row, text="Cancel", command=window.destroy).pack(side="left")
+        window.bind("<Return>", done)
+        window.bind("<Escape>", lambda e: window.destroy())
+        window.geometry(f"+{self.root.winfo_rootx() + 200}+{self.root.winfo_rooty() + 150}")
+        boxes[0].focus_set()
+        window.grab_set()
+        window.wait_window()
+        return answer or None
+
     def extract_pages(self):
         if not self.editor or not self.finish():
             return
@@ -363,6 +438,10 @@ class App:
             self.targets = self.editor.marks(self.page, pymupdf.PDF_ANNOT_TEXT)
         elif self.mode.get() == "highlight":
             self.targets = self.editor.marks(self.page, pymupdf.PDF_ANNOT_HIGHLIGHT)
+        elif self.mode.get() == "draw":
+            self.targets = self.editor.marks(self.page, *DRAWINGS)
+        elif self.mode.get() == "move":
+            self.targets = self.editor.pictures(self.page)
         star = "*" if self.editor.dirty else ""
         self.root.title(f"{star}{os.path.basename(self.editor.path)} - PDF Editor")
 
@@ -372,6 +451,8 @@ class App:
                 self.status.set("This page looks like a scan. Press \"Read this scan\", then use Edit text.")
             else:
                 self.status.set("There is nothing to edit here in this mode.")
+        elif self.editor and self.mode.get() == "move" and not self.targets:
+            self.status.set("There are no pictures on this page that can be moved.")
         else:
             self.status.set(HINTS[self.mode.get()])
 
@@ -393,6 +474,8 @@ class App:
 
     def _at(self, point):
         inside = [t for t in self.targets if point in t.rect]
+        if self.mode.get() == "move":
+            return min(inside, default=None, key=lambda t: abs(t.rect))
         # Boxes of tight lines overlap, so take the one whose middle is nearest.
         return min(inside, default=None, key=lambda t: abs((t.rect.y0 + t.rect.y1) / 2 - point.y))
 
@@ -400,12 +483,19 @@ class App:
         self.hot = target
         self.canvas.delete("hot")
         if target is not None:
-            self.canvas.create_rectangle(*self._to_canvas(target.rect), outline="#0067c0", width=2, tags="hot")
+            box = self._to_canvas(target.rect)
+            self.canvas.create_rectangle(*box, outline="#0067c0", width=2, tags="hot")
+            if isinstance(target, Picture):
+                self.canvas.create_rectangle(box[2] - GRIP, box[3] - GRIP, box[2] + GRIP, box[3] + GRIP,
+                                             fill="#0067c0", outline="white", tags="hot")
 
     def _hover(self, event):
         if self.box or not self.editor:
             return
         target = self._at(self._to_page(event))
+        if self.mode.get() == "move":  # a picture stays chosen until another is clicked
+            self.canvas["cursor"] = "sizing" if self._on_grip(event) else "fleur" if target else ""
+            return
         if target is not self.hot:
             self._highlight(target)
             if self.mode.get() == "comment":
@@ -442,6 +532,13 @@ class App:
             return
         if self.mode.get() in DRAGGED:
             self.start = self._on_page(event)
+            self.path = [self.start]
+            return
+        if self.mode.get() == "move":
+            self.resizing = self._on_grip(event)
+            if not self.resizing:
+                self._highlight(self._at(point))
+            self.start = point if self.hot else None
             return
         target = self._at(point)
         if target is not None:
@@ -455,12 +552,67 @@ class App:
         point, page = self._to_page(event), self.editor.doc[self.page].rect
         return pymupdf.Point(min(max(point.x, 0), page.x1), min(max(point.y, 0), page.y1))
 
+    def _on_grip(self, event):
+        if not isinstance(self.hot, Picture):
+            return False
+        _, _, x, y = self._to_canvas(self.hot.rect)
+        return max(abs(self.canvas.canvasx(event.x) - x), abs(self.canvas.canvasy(event.y) - y)) <= GRIP + 2
+
+    def _new_box(self, end):
+        """Where the chosen picture goes if it is let go at end."""
+        old, page = self.hot.rect, self.editor.doc[self.page].rect
+        if self.resizing:  # keep the proportions
+            times = max((end.x - old.x0) / old.width, (end.y - old.y0) / old.height, 12 / old.width, 12 / old.height)
+            times = min(times, max(1, min((page.x1 - old.x0) / old.width, (page.y1 - old.y0) / old.height)))
+            return pymupdf.Rect(old.x0, old.y0, old.x0 + old.width * times, old.y0 + old.height * times)
+        by = end - self.start
+        x = min(max(old.x0 + by.x, 0), max(0, page.x1 - old.width))
+        y = min(max(old.y0 + by.y, 0), max(0, page.y1 - old.height))
+        return pymupdf.Rect(x, y, x + old.width, y + old.height)
+
+    def _choose_picture(self, box):
+        """Mark the picture that was put in box, after the page was redrawn."""
+        def away(t):
+            return abs((t.rect.tl + t.rect.br) / 2 - (box.tl + box.br) / 2)
+        near = [t for t in self.targets if away(t) < 3]
+        self._highlight(near[-1] if near else None)
+
+    def _ask_picture(self):
+        return filedialog.askopenfilename(parent=self.root, title="Choose a picture", filetypes=[
+            ("Pictures", "*.png *.jpg *.jpeg *.bmp *.gif *.tif *.tiff"), ("All files", "*.*")])
+
+    def _replace_picture(self, event=None):
+        if self.mode.get() == "move" and isinstance(self.hot, Picture):
+            picture, self.start = self.hot, None
+            path = self._ask_picture()
+            if path and self._apply(lambda: self.editor.replace_picture(self.page, picture, path) or ""):
+                self._choose_picture(picture.rect)
+
+    def _delete_picture(self, event=None):
+        if self.mode.get() == "move" and isinstance(self.hot, Picture):
+            picture = self.hot
+            self._apply(lambda: self.editor.delete_picture(self.page, picture) or "")
+
     def _pull(self, event):
         """Show what a drag on the page covers."""
         if self.start is None:
             return
         end = self._on_page(event)
         self.canvas.delete("pull")
+        shape = self.shape.get() if self.mode.get() == "draw" else ""
+        if shape in ("Pen", "Line", "Arrow"):
+            self.path.append(end)
+            points = self.path if shape == "Pen" else [self.start, end]
+            self.canvas.create_line(*[v for p in points for v in self._to_canvas(p)], width=2, fill="#0067c0",
+                                    arrow="last" if shape == "Arrow" else None, tags="pull")
+            return
+        if shape == "Circle":
+            self.canvas.create_oval(*self._to_canvas(pymupdf.Rect(self.start, end).normalize()),
+                                    outline="#0067c0", width=2, tags="pull")
+            return
+        if self.mode.get() == "move":
+            self.canvas.create_rectangle(*self._to_canvas(self._new_box(end)), outline="#0067c0", width=2, dash=(4, 3), tags="pull")
+            return
         boxes = self.editor.selection(self.page, self.start, end) if self.mode.get() == "highlight" else []
         for box in boxes or [pymupdf.Rect(self.start, end).normalize()]:
             self.canvas.create_rectangle(*self._to_canvas(box), outline="#0067c0", width=2, tags="pull")
@@ -471,15 +623,33 @@ class App:
         if start is None:
             return
         end = self._on_page(event)
+        if self.mode.get() == "move":
+            if abs(end - start) * self.zoom * self.scale > 4:
+                self.start = start
+                picture, new = self.hot, self._new_box(end)
+                self.start = None
+                if self._apply(lambda: self.editor.move_picture(self.page, picture, new)):
+                    self._choose_picture(new)
+            return
         box, mode = pymupdf.Rect(start, end).normalize(), self.mode.get()
         moved = max(box.width, box.height) * self.zoom * self.scale > 5
         if mode == "picture":
-            path = filedialog.askopenfilename(parent=self.root, title="Choose a picture", filetypes=[
-                ("Pictures", "*.png *.jpg *.jpeg *.bmp *.gif *.tif *.tiff"), ("All files", "*.*")])
+            path = self._ask_picture()
             if path:
-                self._apply(lambda: self.editor.add_picture(self.page, path, box) or "")
-        elif mode == "highlight":
-            if moved:
+                self.mode.set("move")  # so it can be put in place at once
+                placed = []
+                if self._apply(lambda: placed.append(self.editor.add_picture(self.page, path, box)) or ""):
+                    self._choose_picture(placed[0])
+                    if self.hot:
+                        self.status.set("Added. " + HINTS["move"])
+                else:
+                    self.mode.set("picture")
+        elif mode in ("highlight", "draw"):
+            if moved and mode == "draw":
+                points = self.path if self.shape.get() == "Pen" else [start, end]
+                self._apply(lambda: self.editor.add_drawing(
+                    self.page, self.shape.get().lower(), points, COLOURS[self.colour.get()]) or "")
+            elif moved:
                 self._apply(lambda: self.editor.highlight(self.page, start, end) or "")
             elif self._at(end):
                 self._edit(self._at(end))
@@ -491,9 +661,11 @@ class App:
                     messagebox.showwarning("PDF Editor", notes[0], parent=self.root)
 
     def _edit(self, target):
-        if isinstance(target, Mark):
-            if self.mode.get() == "highlight":
-                self._apply(lambda: self.editor.remove_highlight(self.page, target.xref) or "")
+        if isinstance(target, Picture):
+            self._replace_picture()
+        elif isinstance(target, Mark):
+            if self.mode.get() != "comment":
+                self._apply(lambda: self.editor.remove_mark(self.page, target.xref) or "")
             else:
                 r = target.rect
                 self._type_box(pymupdf.Rect(r.x0, r.y0, r.x0 + 200, r.y0 + 30), target.text, 11,
@@ -763,11 +935,22 @@ def selftest(folder):
         page = Editor(copy).doc[0]
         assert page.get_pixmap().pixel(100, 95) == (0, 0, 0) and page.first_annot.info["content"] == "Checked"
         lines.append("marks ok")
+        drawn = Editor(source)
+        drawn.watermark("DRAFT", (0.5, 0.5, 0.5))
+        drawn.number_pages("Page {n}", "bottom centre")
+        drawn.add_drawing(0, "arrow", [(300, 300), (400, 350)], (1, 0, 0))
+        page.get_pixmap(dpi=40).save(os.path.join(folder, "small.png"))
+        drawn.add_picture(0, os.path.join(folder, "small.png"), pymupdf.Rect(300, 400, 400, 500))
+        drawn.move_picture(0, drawn.pictures(0)[0], pymupdf.Rect(100, 400, 170, 500))
+        drawn.save(copy)
+        page = Editor(copy).doc[0]
+        assert "Page 1" in page.get_text() and page.first_annot and any(abs(i["bbox"][3] - 500) < 1 for i in page.get_image_info())
+        lines.append("extras ok")
     except Exception as e:
         lines.append(f"FAILED {type(e).__name__}: {e}")
     with open(os.path.join(folder, "selftest.txt"), "w") as f:
         f.write("\n".join(lines))
-    return 0 if lines[-1] == "marks ok" else 1
+    return 0 if lines[-1] == "extras ok" else 1
 
 
 def main():

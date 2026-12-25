@@ -3,6 +3,8 @@
 """Opens a PDF and changes it. No window code here."""
 import contextlib
 import functools
+import itertools
+import math
 import os
 import re
 import tempfile
@@ -70,10 +72,21 @@ class Field:
 
 @dataclass
 class Mark:
-    """A comment or a highlight."""
+    """A comment, a highlight or a drawing."""
     xref: int
     rect: pymupdf.Rect
     text: str
+
+
+@dataclass
+class Picture:
+    rect: pymupdf.Rect
+    name: str  # what the page calls it
+    place: int  # which use of that name on the page
+    shape: pymupdf.Matrix  # how it is stretched and turned
+
+
+DRAWINGS = (pymupdf.PDF_ANNOT_INK, pymupdf.PDF_ANNOT_LINE, pymupdf.PDF_ANNOT_SQUARE, pymupdf.PDF_ANNOT_CIRCLE)
 
 
 # ---------- fonts ----------
@@ -239,6 +252,8 @@ def _letter_boxes(page):
     """For each line of text: [(letter, the box its ink fills, a thin strip through its middle)]."""
     for block in page.get_text("rawdict", flags=TEXT_FLAGS)["blocks"]:
         for line in block.get("lines", []):
+            if _slanted(line):
+                continue  # its letters' boxes cover far more than the letters
             letters = []
             for span in line["spans"]:
                 size = span["size"]
@@ -251,6 +266,54 @@ def _letter_boxes(page):
                     if not box.is_empty:
                         letters.append((ch["c"], box, box + (dx, dy, -dx, -dy)))
             yield letters
+
+
+def _slanted(line):
+    return max(map(abs, line["dir"])) < 0.999
+
+
+def _slanted_letters(page):
+    """[(letter, its middle)] of text such as a watermark across the page."""
+    found = []
+    for block in page.get_text("rawdict", flags=TEXT_FLAGS)["blocks"]:
+        for line in block.get("lines", []):
+            if _slanted(line):
+                found += [(ch["c"], (pymupdf.Rect(ch["bbox"]).tl + pymupdf.Rect(ch["bbox"]).br) / 2)
+                          for span in line["spans"] for ch in span["chars"]]
+    return found
+
+
+def _straight_words(page):
+    """The page's words, leaving out slanted ones."""
+    blocks = page.get_text("dict", flags=pymupdf.TEXTFLAGS_WORDS)["blocks"]
+    slanted = {(b["number"], i) for b in blocks for i, line in enumerate(b.get("lines", [])) if _slanted(line)}
+    return [w for w in page.get_text("words") if (w[5], w[6]) not in slanted]
+
+
+WATERMARK = re.compile(rb"/OpeMark\d+\s+Do\b")
+
+
+@contextlib.contextmanager
+def _watermark_aside(page, box=None):
+    """Take this app's own watermark off while text is removed, or letters crossing that text would go too.
+
+    It stays off if all of it lies in box.
+    """
+    doc, code = page.parent, page.read_contents()
+    names = [m.group().split()[0][1:].decode() for m in WATERMARK.finditer(code)]
+    if names:
+        forms = {n: doc.xref_get_key(page.xref, f"Resources/XObject/{n}")[1] for n in names}
+        everything = Counter(_slanted_letters(page))
+        _set_code(page, WATERMARK.sub(b"", code))
+        mine = everything - Counter(_slanted_letters(page))
+        if box is not None and all(middle in box for _, middle in mine):
+            forms = {}
+    yield
+    if names:
+        page.wrap_contents()
+        for name, form in forms.items():
+            _set(doc, page.xref, f"Resources/XObject/{name}", form)
+            pymupdf.TOOLS._insert_contents(page, f"\nq /{name} Do Q\n".encode(), True)
 
 
 def _around_boxes(boxes):
@@ -314,6 +377,59 @@ def _drop_spoken_text(doc, page):
             shorter = (SPOKEN_TAG if tag else SPOKEN).sub(b"", text)
             if shorter != text:
                 doc.update_object(xref, shorter.decode("utf-8", "surrogateescape"))
+
+
+def _read_picture(path):
+    """Returns (data, how far to turn it, width, height)."""
+    try:
+        with open(path, "rb") as f:
+            data = f.read()
+        pix = pymupdf.Pixmap(data)
+        image = pymupdf.mupdf.fz_new_image_from_buffer(pymupdf.mupdf.fz_new_buffer_from_copied_data(data))
+        turned = {2: 90, 3: 180, 4: 270}.get(pymupdf.mupdf.fz_image_orientation(image), 0)  # how the camera was held
+    except OSError as e:
+        raise PdfError(f"Could not open the picture: {e.strerror or e}") from e
+    except Exception as e:
+        raise PdfError("That file is not a picture this app can read.") from e
+    if pix.colorspace is None or pix.colorspace.n != 3:
+        pix = pymupdf.Pixmap(pymupdf.csRGB, pix)
+    # Encoded again, because photos can carry the place where they were taken.
+    data = pix.tobytes("png") if pix.alpha or not data.startswith(b"\xff\xd8") else pix.tobytes("jpeg", jpg_quality=92)
+    return data, turned, *((pix.height, pix.width) if turned in (90, 270) else (pix.width, pix.height))
+
+
+def _shown(name):
+    """Finds where a page draws the picture it calls name."""
+    return re.compile(rb"/" + re.escape(name.encode()) + rb"\s+Do\b")
+
+
+def _look(page, rect):
+    return page.get_pixmap(clip=rect, dpi=50, colorspace=pymupdf.csRGB, alpha=False, annots=False).samples
+
+
+def _take_out(page, picture, instead=b""):
+    code = page.read_contents()
+    use = list(_shown(picture.name).finditer(code))[picture.place]
+    _set_code(page, code[:use.start()] + instead + code[use.end():])
+
+
+def _set_code(page, code):
+    xref = page.parent.get_new_xref()  # a new stream, as pages can share one
+    page.parent.update_object(xref, "<<>>")
+    page.parent.update_stream(xref, code)
+    page.set_contents(xref)
+
+
+def _in_file(page, shape):
+    """The matrix a page needs to draw a picture with this shape on screen."""
+    return pymupdf.Matrix(1, 0, 0, -1, 0, 1) * shape * ~page.transformation_matrix
+
+
+def _put_back(page, picture, box):
+    """Draw a picture that was taken out, on top of the page and fitted to box."""
+    page.wrap_contents()
+    numbers = " ".join(f"{v:.4f}" for v in _in_file(page, picture.shape * picture.rect.torect(box)))
+    pymupdf.TOOLS._insert_contents(page, f"\nq {numbers} cm /{picture.name} Do Q\n".encode(), True)
 
 
 def _around(units):
@@ -513,8 +629,9 @@ class Editor:
             expected = _letters(page) - Counter(c for u in in_file for c in u.text if not c.isspace())
             for u in in_file:
                 page.add_redact_annot(self._strip(u, everything), cross_out=False)
-            page.apply_redactions(images=pymupdf.PDF_REDACT_IMAGE_NONE, graphics=pymupdf.PDF_REDACT_LINE_ART_NONE,
-                                  text=pymupdf.PDF_REDACT_TEXT_REMOVE)
+            with _watermark_aside(page):
+                page.apply_redactions(images=pymupdf.PDF_REDACT_IMAGE_NONE, graphics=pymupdf.PDF_REDACT_LINE_ART_NONE,
+                                      text=pymupdf.PDF_REDACT_TEXT_REMOVE)
             if _letters(page) != expected:
                 raise PdfError("That text cannot be changed without damaging what is around it, so nothing was changed.")
         shapes = [u for u in in_file if u.drawn]
@@ -713,9 +830,9 @@ class Editor:
 
     # ----- comments and highlights -----
 
-    def marks(self, number, kind):
-        """kind is pymupdf.PDF_ANNOT_TEXT for comments or PDF_ANNOT_HIGHLIGHT."""
-        return [Mark(a.xref, pymupdf.Rect(a.rect), a.info["content"]) for a in self.doc[number].annots(types=[kind])]
+    def marks(self, number, *kinds):
+        """kinds: pymupdf.PDF_ANNOT_TEXT for comments, PDF_ANNOT_HIGHLIGHT, or DRAWINGS."""
+        return [Mark(a.xref, pymupdf.Rect(a.rect), a.info["content"]) for a in self.doc[number].annots(types=kinds)]
 
     def add_comment(self, number, point, text):
         if text.strip():
@@ -734,7 +851,7 @@ class Editor:
 
     def selection(self, number, start, stop):
         """The boxes of the words between two points, one for each line, whichever way it was dragged."""
-        words = self.doc[number].get_text("words")
+        words = _straight_words(self.doc[number])
         area = pymupdf.Rect(start, stop).normalize() + (-0.5, -0.5, 0.5, 0.5)
         if not any(area.intersects(w[:4]) for w in words):
             return []
@@ -765,29 +882,34 @@ class Editor:
         with self._change(number) as page:
             page.add_highlight_annot(boxes)
 
-    def remove_highlight(self, number, xref):
+    def remove_mark(self, number, xref):
         with self._change(number) as page:
             page.delete_annot(page.load_annot(xref))
+
+    def add_drawing(self, number, shape, points, color):
+        """shape is pen, line, arrow, box or circle. All but pen use the first and last point."""
+        first, last = pymupdf.Point(points[0]), pymupdf.Point(points[-1])
+        with self._change(number) as page:
+            if shape == "pen":
+                note = page.add_ink_annot([[tuple(p) for p in points]])
+            elif shape in ("line", "arrow"):
+                note = page.add_line_annot(first, last)
+                if shape == "arrow":
+                    note.set_line_ends(pymupdf.PDF_ANNOT_LE_NONE, pymupdf.PDF_ANNOT_LE_CLOSED_ARROW)
+            else:
+                box = pymupdf.Rect(first, last).normalize()
+                if box.width < 3 or box.height < 3:
+                    raise PdfError("Drag a larger box to draw that shape.")
+                note = page.add_rect_annot(box) if shape == "box" else page.add_circle_annot(box)
+            note.set_border(width=2)
+            note.set_colors(stroke=color, fill=color if shape == "arrow" else None)
+            note.update()
 
     # ----- pictures -----
 
     def add_picture(self, number, path, box):
         """Place an image file inside box, or 150 wide from box's corner if box has no size."""
-        try:
-            with open(path, "rb") as f:
-                data = f.read()
-            pix = pymupdf.Pixmap(data)
-            image = pymupdf.mupdf.fz_new_image_from_buffer(pymupdf.mupdf.fz_new_buffer_from_copied_data(data))
-            turned = {2: 90, 3: 180, 4: 270}.get(pymupdf.mupdf.fz_image_orientation(image), 0)  # how the camera was held
-        except OSError as e:
-            raise PdfError(f"Could not open the picture: {e.strerror or e}") from e
-        except Exception as e:
-            raise PdfError("That file is not a picture this app can read.") from e
-        if pix.colorspace is None or pix.colorspace.n != 3:
-            pix = pymupdf.Pixmap(pymupdf.csRGB, pix)
-        # Encoded again, because photos can carry the place where they were taken.
-        data = pix.tobytes("png") if pix.alpha or not data.startswith(b"\xff\xd8") else pix.tobytes("jpeg", jpg_quality=92)
-        wide, high = (pix.height, pix.width) if turned in (90, 270) else (pix.width, pix.height)
+        data, turned, wide, high = _read_picture(path)
         with self._change(number) as page:
             if box.width < 8 or box.height < 8:
                 scale = min(150 / wide, (page.rect.width - 10) / wide, (page.rect.height - 10) / high)
@@ -796,6 +918,110 @@ class Editor:
                 y = max(0, min(box.y0, page.rect.height - h))
                 box = pymupdf.Rect(x, y, x + w, y + h)
             page.insert_image(box, stream=data, rotate=turned)
+        return box
+
+    def pictures(self, number):
+        """The pictures that can be moved. Not a scan of the page, nor pictures inside larger drawings."""
+        page = self.doc[number]
+        uses = {}
+        for info in page.get_image_info(xrefs=True):
+            uses.setdefault(info["xref"], []).append(info)
+        found, code = [], page.read_contents()
+        images = page.get_images(full=True)
+        for xref, infos in uses.items():
+            names = {i[7] for i in images if i[0] == xref and not i[9]}  # one picture can have several names
+            drawn = sorted((use.start(), name, place) for name in names
+                           for place, use in enumerate(_shown(name).finditer(code)))
+            if len(infos) != len(drawn):
+                continue
+            for info, (_, name, place) in zip(infos, drawn):
+                rect = pymupdf.Rect(info["bbox"])
+                if not rect.is_empty and abs(rect & page.rect) < 0.85 * abs(page.rect):
+                    found.append(Picture(rect, name, place, pymupdf.Matrix(info["transform"])))
+        return found
+
+    def move_picture(self, number, picture, box):
+        """Move or resize a picture. Returns a note for the user, or ""."""
+        with self._change(number) as page:
+            before = _look(page, picture.rect)
+            _take_out(page, picture)
+            _put_back(page, picture, picture.rect)
+            now = _look(page, picture.rect)
+            differ = sum(abs(a - b) > 40 for a, b in zip(before, now)) > 0.01 * len(now)
+            if differ or picture.rect != box:
+                last = max(p.place for p in self.pictures(number) if p.name == picture.name)
+                _take_out(page, Picture(picture.rect, picture.name, last, picture.shape))
+                _put_back(page, picture, box)
+            self.ocr.pop(number, None)
+        return ("Moved. Parts of this picture were cropped or covered before and may show now. Press Undo to go back."
+                if differ else "")
+
+    def replace_picture(self, number, picture, path):
+        data, turned, _, _ = _read_picture(path)
+        with self._change(number) as page:
+            listed, names = _listed(self.doc, number), {i[7] for i in page.get_images(full=True)}
+            page.insert_image(picture.rect, stream=data, rotate=turned)
+            new = next(p for p in self.pictures(number) if p.name not in names)
+            _take_out(page, new)
+            # Draw it where the old one was drawn, so text on top stays on top.
+            turn = _in_file(page, new.shape) * ~_in_file(page, picture.shape)
+            numbers = " ".join(f"{v:.6f}" for v in turn)
+            _take_out(page, picture, f"q {numbers} cm /{new.name} Do Q".encode())
+            _unlist(self.doc, [number], listed)
+            self.ocr.pop(number, None)
+
+    def delete_picture(self, number, picture):
+        with self._change(number) as page:
+            self._drop_picture(number, page, picture)
+
+    def _drop_picture(self, number, page, picture):
+        listed = _listed(self.doc, number)
+        _take_out(page, picture)
+        _unlist(self.doc, [number], listed)
+        self.ocr.pop(number, None)
+
+    # ----- every page -----
+
+    def watermark(self, text, color):
+        """Large see-through words across every page."""
+        text = " ".join(text.split())
+        if not text:
+            raise PdfError("Type the words for the watermark.")
+        with self._change() as doc:
+            font, _ = _pick_font(doc[0], Unit(pymupdf.Rect(), "", pymupdf.Point(), 11, font="Helvetica", scan=True), text)
+            for page in doc:
+                w, h = page.rect.width, page.rect.height
+                size = min(0.75 * math.hypot(w, h) / font.text_length(text, 1), h / 5)
+                middle = pymupdf.Point(w / 2, h / 2)
+                writer = pymupdf.TextWriter(page.rect)
+                writer.append((w / 2 - font.text_length(text, size) / 2, h / 2 + size * 0.35), text, font=font, fontsize=size)
+                writer.write_text(page, color=color, opacity=0.25,
+                                  morph=(middle, pymupdf.Matrix(math.degrees(math.atan2(h, w)))))
+                # Keep it apart from the page's own text, so that text can still be edited.
+                own, form = page.get_contents()[-1], doc.get_new_xref()
+                parts = " ".join(f"/{k} {doc.xref_get_key(page.xref, 'Resources/' + k)[1]}" for k in ("Font", "ExtGState"))
+                area = " ".join(f"{v:g}" for v in page.mediabox)
+                doc.update_object(form, f"<</Type/XObject/Subtype/Form/BBox[{area}]/Resources<<{parts}>>>>")
+                doc.update_stream(form, doc.xref_stream(own))
+                _set(doc, page.xref, f"Resources/XObject/OpeMark{form}", f"{form} 0 R")
+                doc.update_stream(own, f"\nq /OpeMark{form} Do Q\n".encode())
+
+    def number_pages(self, style, place, start=1):
+        """style holds {n} and {all}; place is like "bottom right". Returns a note for the user, or ""."""
+        covered = []
+        with self._change() as doc:
+            count = doc.page_count
+            font = pymupdf.Font("helv")
+            for i, page in enumerate(doc):
+                text = style.format(n=start + i, all=start + count - 1)
+                wide = font.text_length(text, 10)
+                x = 36 if "left" in place else page.rect.width - 36 - wide if "right" in place else (page.rect.width - wide) / 2
+                y = 32 if "top" in place else page.rect.height - 24
+                if any(pymupdf.Rect(x, y - 8, x + wide, y + 2).intersects(w[:4]) for w in _straight_words(page)):
+                    covered.append(str(i + 1))
+                page.insert_text((x, y), text, fontsize=10, fontname="helv")
+        return (f"Check page {', '.join(covered[:8])}{' and more' * (len(covered) > 8)}: "
+                "the number is on top of other text." if covered else "")
 
     # ----- blacking out -----
 
@@ -809,49 +1035,61 @@ class Editor:
             _drop_spoken_text(self.doc, page)
             listed = _listed(self.doc, number)
             covered, strips, paint, words = Counter(), [], [box], []
-            for line in _letter_boxes(page):
-                hit = [(c, r, strip) for c, r, strip in line if abs(r & box) >= 0.2 * abs(r)]
-                if hit:
-                    covered.update(c for c, _, _ in hit if not c.isspace())
-                    strips += [strip for _, _, strip in hit]
-                    paint.append(_around_boxes([r for _, r, _ in hit]) + (-0.5, -0.5, 0.5, 0.5))
-                    words.append("".join(c for c, _, _ in hit).strip())
-            words += [str(w.field_value) for w in page.widgets() if w.rect.intersects(box)]
-            before = _letters(page)
-            near = _drawings_outside(page, box)
+            with _watermark_aside(page, box):
+                for line in _letter_boxes(page):
+                    inside = [abs(r & box) >= 0.2 * abs(r) for _, r, _ in line]
+                    hit = [letter for letter, yes in zip(line, inside) if yes]
+                    if hit:
+                        covered.update(c for c, _, _ in hit if not c.isspace())
+                        for yes, run in itertools.groupby(zip(line, inside), key=lambda pair: pair[1]):
+                            if yes:  # one strip for neighbours, as removing letters one by one is slow
+                                strips.append(_around_boxes([strip for (_, _, strip), _ in run]))
+                        paint.append(_around_boxes([r for _, r, _ in hit]) + (-0.5, -0.5, 0.5, 0.5))
+                        words.append("".join(c for c, _, _ in hit).strip())
+                for letter, middle in _slanted_letters(page):
+                    if middle in box:
+                        covered[letter] += 1
+                        strips.append(pymupdf.Rect(middle, middle) + (-0.3, -0.3, 0.3, 0.3))
+                words += [str(w.field_value) for w in page.widgets() if w.rect.intersects(box)]
+                before = _letters(page)
+                near = _drawings_outside(page, box)
 
-            if self.doc.xref_get_key(self.doc.pdf_catalog(), "AcroForm/XFA")[0] != "null":
-                self.doc.xref_set_key(self.doc.pdf_catalog(), "AcroForm/XFA", "null")  # a second copy of all answers
-            _delete_fields(self.doc, page, box)
-            note = page.first_annot
-            while note:
-                note = page.delete_annot(note) if pymupdf.Rect(note.rect).intersects(box) else note.next
-            for link in page.get_links():
-                if link["from"].intersects(box):
-                    page.delete_link(link)
+                if self.doc.xref_get_key(self.doc.pdf_catalog(), "AcroForm/XFA")[0] != "null":
+                    _set(self.doc, self.doc.pdf_catalog(), "AcroForm/XFA", "null")  # a second copy of all answers
+                _delete_fields(self.doc, page, box)
+                note = page.first_annot
+                while note:
+                    note = page.delete_annot(note) if pymupdf.Rect(note.rect).intersects(box) else note.next
+                for link in page.get_links():
+                    if link["from"].intersects(box):
+                        page.delete_link(link)
 
-            if strips:
-                for strip in strips:
-                    page.add_redact_annot(strip, fill=False, cross_out=False)
-                page.apply_redactions(images=pymupdf.PDF_REDACT_IMAGE_NONE, graphics=pymupdf.PDF_REDACT_LINE_ART_NONE,
-                                      text=pymupdf.PDF_REDACT_TEXT_REMOVE)
-            for area in paint:
-                page.add_redact_annot(area, fill=False, cross_out=False)
-            # Text on a layer that is switched off cannot be seen above, so then take all text in the box.
-            text = pymupdf.PDF_REDACT_TEXT_REMOVE if self.doc.get_ocgs() else pymupdf.PDF_REDACT_TEXT_NONE
-            page.apply_redactions(images=pymupdf.PDF_REDACT_IMAGE_PIXELS, text=text,
-                                  graphics=pymupdf.PDF_REDACT_LINE_ART_REMOVE_IF_COVERED)
-
-            # Outlines count as larger than they look, so those inside the box need a little more room.
-            drawn = [d for d in page.get_drawings() if _inside(d["rect"], box)]
-            if drawn:
-                for d in drawn:
-                    more = 11 * (d["width"] or 0) + 1
-                    page.add_redact_annot(d["rect"] + (-more, -more, more, more), fill=False, cross_out=False)
-                page.apply_redactions(images=pymupdf.PDF_REDACT_IMAGE_NONE, text=pymupdf.PDF_REDACT_TEXT_NONE,
+                if strips:
+                    for strip in strips:
+                        page.add_redact_annot(strip, fill=False, cross_out=False)
+                    page.apply_redactions(images=pymupdf.PDF_REDACT_IMAGE_NONE, graphics=pymupdf.PDF_REDACT_LINE_ART_NONE,
+                                          text=pymupdf.PDF_REDACT_TEXT_REMOVE)
+                for area in paint:
+                    page.add_redact_annot(area, fill=False, cross_out=False)
+                # Text on a layer that is switched off cannot be seen above, so then take all text in the box.
+                text = pymupdf.PDF_REDACT_TEXT_REMOVE if self.doc.get_ocgs() else pymupdf.PDF_REDACT_TEXT_NONE
+                page.apply_redactions(images=pymupdf.PDF_REDACT_IMAGE_PIXELS, text=text,
                                       graphics=pymupdf.PDF_REDACT_LINE_ART_REMOVE_IF_COVERED)
 
-            if any(abs(r & box) >= 0.2 * abs(r) for line in _letter_boxes(page) for c, r, _ in line if not c.isspace()):
+                # Outlines count as larger than they look, so those inside the box need a little more room.
+                drawn = [d for d in page.get_drawings() if _inside(d["rect"], box)]
+                if drawn:
+                    for d in drawn:
+                        more = 11 * (d["width"] or 0) + 1
+                        page.add_redact_annot(d["rect"] + (-more, -more, more, more), fill=False, cross_out=False)
+                    page.apply_redactions(images=pymupdf.PDF_REDACT_IMAGE_NONE, text=pymupdf.PDF_REDACT_TEXT_NONE,
+                                          graphics=pymupdf.PDF_REDACT_LINE_ART_REMOVE_IF_COVERED)
+
+                if any(abs(r & box) >= 0.2 * abs(r) for line in _letter_boxes(page) for c, r, _ in line if not c.isspace()):
+                    raise PdfError("The text there could not be removed safely, so nothing was changed.")
+            # Nor may anything be hidden, but still in the file, where the black goes past the box.
+            if any(abs(r & area) >= 0.5 * abs(r)
+                   for area in paint for line in _letter_boxes(page) for c, r, _ in line if not c.isspace()):
                 raise PdfError("The text there could not be removed safely, so nothing was changed.")
             if before - covered - _letters(page):
                 warnings.append("A few letters right next to the box were removed as well.")
@@ -970,7 +1208,7 @@ def _straighten(page):
     doc, turn = page.parent, page.rotation
     for xref in [w.xref for w in page.widgets()]:
         kind, angle = doc.xref_get_key(xref, "MK/R")  # a field's own direction, counted the other way round
-        doc.xref_set_key(xref, "MK/R", str(((int(angle) if kind == "int" else 0) - turn) % 360))
+        _set(doc, xref, "MK/R", str(((int(angle) if kind == "int" else 0) - turn) % 360))
     # remove_rotation() misplaces most kinds of notes and marks, so take them off the page and turn them here.
     notes = [x for x, kind, _ in page.annot_xrefs() if kind not in (pymupdf.PDF_ANNOT_WIDGET, pymupdf.PDF_ANNOT_LINK)]
     if notes:
@@ -1047,9 +1285,19 @@ def _delete_fields(doc, page, box=None):
                 fields = doc.xref_object(holder, compressed=True)
                 doc.update_object(holder, re.sub(rf"\b{xref} 0 R", "", fields))
             elif listed[0] == "array":
-                doc.xref_set_key(holder, key, re.sub(rf"\b{xref} 0 R", "", listed[1]))
+                _set(doc, holder, key, re.sub(rf"\b{xref} 0 R", "", listed[1]))
             doc.update_object(xref, "<<>>")
             kind, parent = above
+
+
+def _set(doc, xref, path, value):
+    """Like xref_set_key, but also when parts of the path are kept in objects of their own."""
+    *above, _ = path.split("/")
+    for i in range(len(above)):
+        kind, target = doc.xref_get_key(xref, "/".join(above[:i + 1]))
+        if kind == "xref":
+            return _set(doc, int(target.split()[0]), path.split("/", i + 1)[-1], value)
+    doc.xref_set_key(xref, path, value)
 
 
 def _load(data, password):

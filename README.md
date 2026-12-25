@@ -14,19 +14,23 @@ A small, free Windows app for editing PDF files: change text, organise pages, ad
 - **Form fields:** fill in text boxes, tick boxes and drop-downs.
 - **Pages:** combine PDFs, and reorder, rotate, delete or extract pages.
 - **Highlight and comment:** drag across text to highlight it, or click to leave a comment. Click one to change or remove it.
-- **Pictures:** place a picture or an image of your signature.
+- **Pictures:** place a picture or an image of your signature. Move, resize, replace or delete pictures, including many that were already in the PDF.
+- **Draw:** freehand lines, straight lines, arrows, boxes and circles.
+- **Watermark and page numbers:** add them to every page at once.
 - **Black out:** drag a box over private details. The text and picture parts under it are removed from the copy, not just covered.
 - **Passwords:** open protected files with the password. The copy keeps the same protection.
 - **Totals:** when a number changes, it offers to update the sums that depend on it. Nothing changes without your yes.
 - **Scans:** reads scanned pages with the text recognition built into Windows, so words in a picture can be changed too.
 
-| Black out, highlight, comment and sign | Combine, reorder and rotate pages |
+| Black out, highlight, comment and sign | Draw, move pictures and add a watermark |
 |---|---|
-| ![An order with the name blacked out, the total highlighted, a comment and a signature](screenshots/marks.png) | ![A list of small page pictures with two pages chosen](screenshots/pages.png) |
+| ![An order with the name blacked out, the total highlighted, a comment and a signature](screenshots/marks.png) | ![An order with a DRAFT watermark, a circled total, an arrow and a signature being moved](screenshots/extras.png) |
 
 | Totals follow your change, if you agree | Scanned pages can be edited too |
 |---|---|
 | ![A list of old and new totals with tick boxes](screenshots/totals.png) | ![Changing a name on a scanned page](screenshots/scan.png) |
+
+![Combining, reordering and rotating pages: a list of small page pictures with two pages chosen](screenshots/pages.png)
 
 Only change documents you have the right to change.
 
@@ -36,6 +40,8 @@ Only change documents you have the right to change.
 - Edits on scans are approximate. Handwriting is not supported.
 - It cannot write Indian scripts, Arabic or Hebrew.
 - Black out works on one place at a time. It warns when it finds the same words elsewhere in the file, but it cannot remove them from bookmarks or the document title, and it does not check words inside pictures or attached files. Check the copy before you share it.
+- A watermark or page numbers can be undone until you close the file, not after. Page numbers do not follow later reordering.
+- Some pictures cannot be moved, such as full-page scans.
 - Totals are checked one page at a time.
 - Editing a digitally signed PDF makes the signature invalid in the copy.
 

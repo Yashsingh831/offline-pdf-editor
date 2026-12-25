@@ -52,7 +52,7 @@ def test_highlight(tmp_path):
         assert len(ed.selection(0, *ends)) == 3
         ed.highlight(0, *ends)
         mark, = ed.marks(0, HIGHLIGHT)
-        ed.remove_highlight(0, mark.xref)
+        ed.remove_mark(0, mark.xref)
         assert ed.marks(0, HIGHLIGHT) == []
     with pytest.raises(PdfError, match="no text"):
         ed.highlight(0, pymupdf.Point(300, 500), pymupdf.Point(400, 520))
