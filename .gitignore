@@ -1,0 +1,8 @@
+.venv/
+build/
+dist/
+release/
+__pycache__/
+.pytest_cache/
+docs/
+pdf-editor-design.md

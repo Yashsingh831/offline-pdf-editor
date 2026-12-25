@@ -1,0 +1,124 @@
+import tkinter as tk
+
+import pymupdf
+import pytest
+
+import app as window
+from app import App
+
+
+@pytest.fixture(scope="module")
+def root():
+    root = tk.Tk()  # one for all tests: Windows sometimes fails to open many in one process
+    yield root
+    root.destroy()
+
+
+@pytest.fixture
+def app(root, tmp_path):
+    doc = pymupdf.open()
+    page = doc.new_page()
+    for x, y, text in [(72, 100, "John Smith"), (72, 200, "Work"), (400, 200, "1,250.00"),
+                       (72, 230, "Total"), (400, 230, "1,250.00")]:
+        page.insert_text((x, y), text)
+    doc.new_page().insert_text((72, 100), "Second page")
+    doc.save(tmp_path / "in.pdf")
+    app = App(root)
+    app.open(str(tmp_path / "in.pdf"))
+    root.update()
+    yield app
+    for child in root.winfo_children():
+        child.destroy()
+
+
+def click(app, text):
+    target = next(t for t in app.targets if t.text == text)
+    x0, y0, x1, y1 = app._to_canvas(target.rect)
+    app.canvas.event_generate("<Button-1>", x=int((x0 + x1) / 2), y=int((y0 + y1) / 2))
+    app.root.update()
+
+
+def type_in(app, text, key="<Return>"):
+    app.box.delete(0, "end")
+    app.box.insert(0, text)
+    app.box.focus_force()
+    app.box.event_generate(key)
+    app.root.update()
+
+
+def page_text(app):
+    return app.editor.doc[app.page].get_text()
+
+
+def test_click_type_enter(app):
+    click(app, "John Smith")
+    type_in(app, "Priya Rao")
+    assert app.box is None and "Priya Rao" in page_text(app)
+    app.undo()
+    assert "John Smith" in page_text(app)
+
+
+def test_escape_changes_nothing(app):
+    click(app, "John Smith")
+    type_in(app, "Nope", "<Escape>")
+    assert app.box is None and not app.editor.dirty
+
+
+@pytest.mark.parametrize("agree, count", [(True, 2), (False, 1)])
+def test_totals_need_a_yes(app, agree, count):
+    asked = []
+    app.choose = lambda changes: asked.append(changes) or (changes if agree else [])
+    click(app, "1,250.00")
+    type_in(app, "1,480.00")
+    assert len(asked) == 1 and page_text(app).count("1,480.00") == count
+    app.undo()
+    assert page_text(app).count("1,250.00") == 2
+
+
+def test_totals_window(app):
+    def press():
+        dialog = next(w for w in app.root.winfo_children() if isinstance(w, tk.Toplevel))
+        dialog.focus_force()
+        dialog.event_generate("<Return>")
+    app.root.after(300, press)
+    click(app, "1,250.00")
+    type_in(app, "1,480.00")
+    assert page_text(app).count("1,480.00") == 2
+
+
+def test_refused_edit_keeps_what_was_typed(app, monkeypatch):
+    shown = []
+    monkeypatch.setattr(window.messagebox, "showwarning", lambda *a, **k: shown.append(a))
+    click(app, "John Smith")
+    type_in(app, "far too long " * 20)
+    assert shown and app.box.get().startswith("far too long")
+    app.cancel()
+
+
+def test_unsaved_changes_question(app, monkeypatch, tmp_path):
+    click(app, "John Smith")
+    type_in(app, "Priya Rao")
+    monkeypatch.setattr(window.messagebox, "askyesnocancel", lambda *a, **k: None)
+    app.close()
+    assert app.root.winfo_exists()
+    monkeypatch.setattr(window.messagebox, "askyesnocancel", lambda *a, **k: True)
+    monkeypatch.setattr(window.filedialog, "asksaveasfilename", lambda **k: str(tmp_path / k["initialfile"]))
+    assert app._ask_to_save()
+    assert "Priya Rao" in pymupdf.open(tmp_path / "in-edited.pdf")[0].get_text()
+    assert not app.editor.dirty
+
+
+def test_add_paragraph_keyboard_and_pages(app):
+    app.mode.set("add")
+    app._mode_changed()
+    app.canvas.event_generate("<Button-1>", x=300, y=300)
+    app.root.update()
+    type_in(app, "PAID")
+    assert "PAID" in page_text(app)
+    app.mode.set("paragraph")
+    app._mode_changed()
+    app._step(1)
+    app._edit(app.hot)
+    app.box.insert("end", " and more")
+    app.turn(1)  # applies the open box first
+    assert "and more" in app.editor.doc[0].get_text() and "Second page" in page_text(app)

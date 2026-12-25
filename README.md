@@ -1,0 +1,39 @@
+# PDF Editor
+
+A small, free Windows app for changing text in PDF files. It works offline, and it never changes your original file: edits are saved as a copy.
+
+**Download:** get `PDF Editor.exe` from the [latest release](../../releases/latest) and double-click it. There is nothing to install. The app is not signed, so Windows may show an "unknown publisher" warning the first time.
+
+## What it does
+
+- **Edit text:** click a word, date or number, type the new one, press Enter. The old text is removed from the page, not covered up.
+- **Paragraph:** rewrite a block of text and it wraps to the same width.
+- **Add text:** click an empty spot and type.
+- **Form fields:** fill in text boxes, tick boxes and drop-downs.
+- **Totals:** when a number changes, it offers to update the sums that depend on it. Nothing changes without your yes.
+- **Scans:** reads scanned pages with the text recognition built into Windows, so words in a picture can be changed too.
+
+Only change documents you have the right to change.
+
+## Limits
+
+- If the PDF's font cannot be reused, the closest one is used.
+- Edits on scans are approximate. Handwriting is not supported.
+- It cannot write Indian scripts, Arabic or Hebrew, or open password-protected files.
+- Totals are checked one page at a time.
+- Editing a digitally signed PDF makes the signature invalid in the copy.
+
+## Build it yourself
+
+Needs Windows and Python 3.11.
+
+    python -m venv .venv
+    .venv\Scripts\python -m pip install --no-deps -r requirements.txt
+    .venv\Scripts\python -m pytest
+    .venv\Scripts\pyinstaller --noconfirm pdf-editor.spec
+
+`--no-deps` is deliberate: `requirements.txt` already lists everything needed.
+
+## Licence
+
+GNU Affero General Public License v3.0, see [LICENSE](LICENSE). It is built on [PyMuPDF](https://github.com/pymupdf/PyMuPDF) (AGPL-3.0) and [PyWinRT](https://github.com/pywinrt/pywinrt) (MIT), and packaged with [PyInstaller](https://pyinstaller.org).
