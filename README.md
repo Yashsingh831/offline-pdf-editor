@@ -1,6 +1,10 @@
-# PDF Editor
+# PDF Editor: a free, offline Adobe Acrobat alternative for Windows
 
-A small, free Windows app for editing PDF files: change text, organise pages, add comments, black out private details and set passwords. It works offline, and it never changes your original file: edits are saved as a copy.
+Edit text in a PDF, convert it to Word or Excel, combine pages, black out private details, add your signature and set passwords. Free and open source.
+
+- **Private:** it works offline. Your files are never uploaded.
+- **Simple:** one file to download. No account, no installation, no watermark added to your work.
+- **Safe:** it never changes your original file. Edits are saved as a copy.
 
 **Download:** get `PDF Editor.exe` from the [latest release](../../releases/latest) and double-click it. There is nothing to install. The app is not signed, so Windows may show an "unknown publisher" warning the first time.
 
@@ -44,6 +48,10 @@ The same order as a PDF, saved as Word, and its table saved as Excel:
 
 Only change documents you have the right to change.
 
+## Compared with Adobe Acrobat
+
+It covers everyday PDF work, not everything Acrobat does. It cannot yet create form fields, compare two PDFs or sign with a digital certificate. To sign, you place a picture of your signature.
+
 ## Limits
 
 - If the PDF's font cannot be reused, the closest one is used.
@@ -75,3 +83,5 @@ Needs Windows and Python 3.11.
 Copyright (C) 2026 Yashsingh831. If you share this app or a changed version of it, keep this notice, say what you changed, and share your source code under the same licence.
 
 GNU Affero General Public License v3.0, see [LICENSE](LICENSE). It is built on [PyMuPDF](https://github.com/pymupdf/PyMuPDF) (AGPL-3.0) and [PyWinRT](https://github.com/pywinrt/pywinrt) (MIT), and packaged with [PyInstaller](https://pyinstaller.org).
+
+This project is not affiliated with or endorsed by Adobe. Adobe and Acrobat are trademarks of Adobe.
