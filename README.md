@@ -1,6 +1,6 @@
 # PDF Editor
 
-A small, free Windows app for changing text in PDF files. It works offline, and it never changes your original file: edits are saved as a copy.
+A small, free Windows app for editing PDF files: change text, organise pages, add comments and black out private details. It works offline, and it never changes your original file: edits are saved as a copy.
 
 **Download:** get `PDF Editor.exe` from the [latest release](../../releases/latest) and double-click it. There is nothing to install. The app is not signed, so Windows may show an "unknown publisher" warning the first time.
 
@@ -20,6 +20,10 @@ A small, free Windows app for changing text in PDF files. It works offline, and 
 - **Totals:** when a number changes, it offers to update the sums that depend on it. Nothing changes without your yes.
 - **Scans:** reads scanned pages with the text recognition built into Windows, so words in a picture can be changed too.
 
+| Black out, highlight, comment and sign | Combine, reorder and rotate pages |
+|---|---|
+| ![An order with the name blacked out, the total highlighted, a comment and a signature](screenshots/marks.png) | ![A list of small page pictures with two pages chosen](screenshots/pages.png) |
+
 | Totals follow your change, if you agree | Scanned pages can be edited too |
 |---|---|
 | ![A list of old and new totals with tick boxes](screenshots/totals.png) | ![Changing a name on a scanned page](screenshots/scan.png) |
@@ -31,7 +35,7 @@ Only change documents you have the right to change.
 - If the PDF's font cannot be reused, the closest one is used.
 - Edits on scans are approximate. Handwriting is not supported.
 - It cannot write Indian scripts, Arabic or Hebrew.
-- Black out works on one place at a time. It warns when it finds the same words elsewhere in the file, but it cannot read words inside pictures or attached files. Check the copy before you share it.
+- Black out works on one place at a time. It warns when it finds the same words elsewhere in the file, but it cannot remove them from bookmarks or the document title, and it does not check words inside pictures or attached files. Check the copy before you share it.
 - Totals are checked one page at a time.
 - Editing a digitally signed PDF makes the signature invalid in the copy.
 
