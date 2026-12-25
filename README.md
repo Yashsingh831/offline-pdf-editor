@@ -12,6 +12,8 @@ A small, free Windows app for changing text in PDF files. It works offline, and 
 - **Paragraph:** rewrite a block of text and it wraps to the same width.
 - **Add text:** click an empty spot and type.
 - **Form fields:** fill in text boxes, tick boxes and drop-downs.
+- **Pages:** combine PDFs, and reorder, rotate, delete or extract pages.
+- **Passwords:** open protected files with the password. The copy keeps the same protection.
 - **Totals:** when a number changes, it offers to update the sums that depend on it. Nothing changes without your yes.
 - **Scans:** reads scanned pages with the text recognition built into Windows, so words in a picture can be changed too.
 
@@ -25,7 +27,7 @@ Only change documents you have the right to change.
 
 - If the PDF's font cannot be reused, the closest one is used.
 - Edits on scans are approximate. Handwriting is not supported.
-- It cannot write Indian scripts, Arabic or Hebrew, or open password-protected files.
+- It cannot write Indian scripts, Arabic or Hebrew.
 - Totals are checked one page at a time.
 - Editing a digitally signed PDF makes the signature invalid in the copy.
 

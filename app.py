@@ -6,12 +6,12 @@ import ctypes
 import os
 import sys
 import tkinter as tk
-from tkinter import filedialog, messagebox, ttk
+from tkinter import filedialog, messagebox, simpledialog, ttk
 
 import pymupdf
 
 import totals
-from editor import Editor, Field, Paragraph, PdfError
+from editor import Editor, Field, NeedsPassword, Paragraph, PdfError
 
 MARGIN = 12
 HINTS = {
@@ -32,6 +32,8 @@ class App:
         self.hot = None  # the target under the pointer or chosen with the arrow keys
         self.box = None  # the open typing box
         self.commit = None  # applies what is in the box
+        self.thumbs = {}  # page number: its small picture in the page list
+        self.drag = None  # (where the press began, are pages being dragged)
         self.mode = tk.StringVar(value="edit")
         self.status = tk.StringVar(value="Open a PDF to start.")
         self._build()
@@ -75,6 +77,7 @@ class App:
         button("in", "+", lambda: self.set_zoom(self.zoom * 1.2), 3)
 
         ttk.Label(root, textvariable=self.status, padding=(8, 4), relief="sunken").pack(side="bottom", fill="x")
+        self._build_pages(root)
         middle = ttk.Frame(root)
         middle.pack(fill="both", expand=True)
         self.canvas = c = tk.Canvas(middle, background="#8a8f98", highlightthickness=0, takefocus=True)
@@ -100,6 +103,219 @@ class App:
         root.bind("<Control-z>", lambda e: None if self.box else self.undo())
         root.protocol("WM_DELETE_WINDOW", self.close)
 
+    def _build_pages(self, root):
+        side = ttk.Frame(root, padding=(6, 0, 0, 6))
+        side.pack(side="left", fill="y")
+        tools = ttk.Frame(side)
+        tools.pack(side="bottom", fill="x", pady=(6, 0))
+        for i, (name, text, command) in enumerate([
+            ("add_pdf", "Add PDF", self.add_pdf), ("rotate", "Rotate", self.rotate_pages),
+            ("delete", "Delete", self.delete_pages), ("extract", "Extract", self.extract_pages)]):
+            self.buttons[name] = ttk.Button(tools, text=text, command=command)
+            self.buttons[name].grid(row=i // 2, column=i % 2, sticky="ew", padx=1, pady=1)
+        tools.columnconfigure((0, 1), weight=1)
+
+        self.thumb = round(110 * self.scale / (96 / 72))
+        ttk.Style(root).configure("Pages.Treeview", rowheight=self.thumb + 12)
+        self.pages = t = ttk.Treeview(side, show="tree", selectmode="extended", style="Pages.Treeview")
+        t.column("#0", width=self.thumb + 70, stretch=False)
+        bar = ttk.Scrollbar(side, orient="vertical", command=t.yview)
+
+        def scrolled(*where):
+            bar.set(*where)
+            self.root.after_idle(self._draw_thumbs)
+
+        t.configure(yscrollcommand=scrolled)
+        bar.pack(side="right", fill="y")
+        t.pack(side="left", fill="y", expand=True)
+        self.marker = tk.Frame(t, background="#0067c0", height=3)  # shows where dragged pages will land
+        t.bind("<<TreeviewSelect>>", self._page_chosen)
+        t.bind("<Button-1>", self._drag_start)
+        t.bind("<B1-Motion>", self._drag_move)
+        t.bind("<ButtonRelease-1>", self._drag_end)
+        t.bind("<Delete>", lambda e: self.delete_pages())
+        t.bind("<Alt-Up>", lambda e: (self.shift_pages(-1), "break")[1])
+        t.bind("<Alt-Down>", lambda e: (self.shift_pages(1), "break")[1])
+
+    # ----- page list -----
+
+    def _list_pages(self):
+        """Match the page list to the document and mark the open page."""
+        count = self.editor.doc.page_count if self.editor else 0
+        rows = self.pages.get_children()
+        for i in range(len(rows), count):
+            self.pages.insert("", "end", iid=str(i), text=f" {i + 1}")
+        if len(rows) > count:
+            self.pages.delete(*rows[count:])
+        if count and str(self.page) not in self.pages.selection():
+            self._select([self.page])
+        self.root.after_idle(self._draw_thumbs)
+
+    def _draw_thumbs(self):
+        """Draw the small pictures that are on screen and not drawn yet."""
+        if not self.editor or not self.pages.winfo_exists():
+            return
+        for row in self.pages.get_children():
+            number = int(row)
+            if number not in self.thumbs and self.pages.bbox(row):
+                size = self.editor.doc[number].rect
+                zoom = self.thumb / max(size.width, size.height)
+                self.thumbs[number] = image = tk.PhotoImage(data=self.editor.render(number, zoom))
+                w, h = image.width(), image.height()
+                for edge in [(0, 0, w, 1), (0, h - 1, w, h), (0, 0, 1, h), (w - 1, 0, w, h)]:
+                    image.put("#9aa0a8", to=edge)  # white pages need an outline on a white list
+                self.pages.item(row, image=self.thumbs[number])
+
+    def _chosen(self):
+        return sorted(int(row) for row in self.pages.selection()) or [self.page]
+
+    def _select(self, numbers):
+        rows = [str(n) for n in numbers]
+        self.pages.selection_set(rows)
+        self.pages.focus(rows[0])
+        self.pages.see(rows[0])
+
+    def _page_chosen(self, event=None):
+        chosen = self._chosen()
+        if not self.editor or not chosen or self.page in chosen:
+            return
+        if self.finish():
+            self.show(chosen[0])
+        else:
+            self._select([self.page])
+
+    def _drag_start(self, event):
+        row = self.pages.identify_row(event.y)
+        self.drag = None
+        if row and not event.state & 0x5:  # Shift and Ctrl choose several pages instead
+            self.drag = (event.y, False)
+            if row in self.pages.selection():
+                self.pages.focus_set()
+                return "break"  # keep all chosen pages chosen while they are dragged
+
+    def _drop_place(self, y):
+        """The page number that dragged pages would land in front of."""
+        y = min(max(1, y), self.pages.winfo_height() - 2)  # the pointer can leave the list while dragging
+        row = self.pages.identify_row(y)
+        if not row:
+            return len(self.pages.get_children())
+        box = self.pages.bbox(row)  # empty for a row that only just shows
+        return int(row) + bool(box and y > box[1] + box[3] / 2)
+
+    def _drag_move(self, event):
+        if not self.drag:
+            return
+        if not self.drag[1] and abs(event.y - self.drag[0]) < 8:
+            return "break"
+        self.drag = (self.drag[0], True)
+        if event.y < 20 or event.y > self.pages.winfo_height() - 20:
+            self.pages.yview_scroll(-1 if event.y < 20 else 1, "units")
+        place = self._drop_place(event.y)
+        rows = self.pages.get_children()
+        box = self.pages.bbox(rows[min(place, len(rows) - 1)])
+        if box:
+            self.marker.place(x=0, y=box[1] + (box[3] if place == len(rows) else 0) - 1, relwidth=1)
+        return "break"
+
+    def _drag_end(self, event):
+        drag, self.drag = self.drag, None
+        self.marker.place_forget()
+        if not drag:
+            return
+        if drag[1]:
+            self.move_pages(self._drop_place(event.y))
+        elif self.pages.identify_row(event.y):
+            self.pages.selection_set(self.pages.identify_row(event.y))
+
+    def _change_pages(self, action, status):
+        """Run a change to the page list. action returns the pages to choose afterwards, and a note."""
+        if not self.editor or not self.finish():
+            return
+        try:
+            chosen, note = action()
+        except PdfError as e:
+            messagebox.showwarning("PDF Editor", str(e), parent=self.root)
+            return
+        self.page = chosen[0]
+        self.thumbs.clear()
+        self._refresh()
+        self._select(chosen)
+        self.canvas.yview_moveto(0)
+        self.status.set(note or status)
+
+    def move_pages(self, place):
+        moving = self._chosen()
+        count = len(self.pages.get_children())
+        rest = [i for i in range(count) if i not in moving]
+        at = sum(i < place for i in rest)
+        order = rest[:at] + moving + rest[at:]
+        if order != list(range(count)):
+            self._change_pages(lambda: (self.editor.arrange(order), (list(range(at, at + len(moving))), ""))[1],
+                               "Moved. Press Undo to go back.")
+
+    def shift_pages(self, by):
+        chosen = self._chosen()
+        if self.editor:
+            self.move_pages(max(0, chosen[0] - 1) if by < 0 else chosen[-1] + 2)
+
+    def rotate_pages(self):
+        chosen = self._chosen()
+        self._change_pages(lambda: (self.editor.rotate(chosen), (chosen, ""))[1], "Turned. Press Undo to go back.")
+
+    def delete_pages(self):
+        chosen = self._chosen()
+        rest = [i for i in range(len(self.pages.get_children())) if i not in chosen]
+        self._change_pages(
+            lambda: (self.editor.arrange(rest), ([min(chosen[0], len(rest) - 1)], ""))[1],
+            f"Deleted {len(chosen)} page{'s' * (len(chosen) > 1)}. Press Undo to bring back.")
+
+    def add_pdf(self):
+        if not self.editor or not self.finish():
+            return
+        path = filedialog.askopenfilename(parent=self.root, title="Add the pages of", filetypes=[("PDF files", "*.pdf")])
+        if not path:
+            return
+        at = self._chosen()[-1] + 1
+
+        def add():
+            result = self._with_password(path, lambda password: self.editor.insert(path, at, password))
+            if result is None:
+                return [self.page], "Nothing was added."
+            return list(range(at, at + result[0])), result[1]
+
+        self._change_pages(add, "Added after the page you had chosen. Drag pages to move them.")
+
+    def extract_pages(self):
+        if not self.editor or not self.finish():
+            return
+        chosen = self._chosen()
+        path = self._ask_where("-pages")
+        if path:
+            try:
+                self.editor.extract(chosen, path)
+            except PdfError as e:
+                messagebox.showwarning("PDF Editor", str(e), parent=self.root)
+                return
+            self.status.set(f"Saved {len(chosen)} page{'s' * (len(chosen) > 1)} as {path}")
+
+    def _with_password(self, path, action):
+        """Run action(password), asking until it is right. Returns None if the user gives up."""
+        password = ""
+        while True:
+            try:
+                return action(password)
+            except NeedsPassword as e:
+                password = simpledialog.askstring(
+                    "Password needed", f"{os.path.basename(path)}\n\n{e}", show="\u2022", parent=self.root)
+                if not password:
+                    return None
+
+    def _ask_where(self, ending):
+        folder, name = os.path.split(os.path.abspath(self.editor.path))
+        return filedialog.asksaveasfilename(
+            parent=self.root, initialdir=folder, initialfile=os.path.splitext(name)[0] + ending + ".pdf",
+            defaultextension=".pdf", filetypes=[("PDF files", "*.pdf")])
+
     def _refresh(self):
         """Redraw the page and find what can be clicked."""
         has = self.editor is not None
@@ -110,6 +326,8 @@ class App:
         if not has:
             return
         pages = self.editor.doc.page_count
+        self.page = min(self.page, pages - 1)  # undoing an added PDF can leave fewer pages
+        self._list_pages()
         self.buttons["undo"].state(["!disabled" if self.editor.history else "disabled"])
         self.buttons["back"].state(["!disabled" if self.page else "disabled"])
         self.buttons["next"].state(["!disabled" if self.page < pages - 1 else "disabled"])
@@ -300,6 +518,7 @@ class App:
         except PdfError as e:
             messagebox.showwarning("PDF Editor", str(e), parent=self.root)
             return False
+        self.thumbs.pop(self.page, None)
         self._refresh()
         self.status.set(note.strip() or "Done. Press Undo to go back, or Save copy when you are finished.")
         return True
@@ -331,11 +550,15 @@ class App:
         if not path:
             return
         try:
-            editor = Editor(path)
+            editor = self._with_password(path, lambda password: Editor(path, password))
         except PdfError as e:
             messagebox.showwarning("PDF Editor", str(e), parent=self.root)
             return
+        if editor is None:
+            return
         self.editor, self.page = editor, 0
+        self.thumbs.clear()
+        self.pages.delete(*self.pages.get_children())
         self.root.update_idletasks()
         room = self.canvas.winfo_width() - 2 * MARGIN
         self.zoom = min(1.5, max(0.5, room / (editor.doc[0].rect.width * self.scale)))
@@ -351,10 +574,7 @@ class App:
         """Returns True if a copy was saved."""
         if not self.editor or not self.finish():
             return False
-        folder, name = os.path.split(os.path.abspath(self.editor.path))
-        path = filedialog.asksaveasfilename(
-            parent=self.root, initialdir=folder, initialfile=os.path.splitext(name)[0] + "-edited.pdf",
-            defaultextension=".pdf", filetypes=[("PDF files", "*.pdf")])
+        path = self._ask_where("-edited")
         if not path:
             return False
         try:
@@ -369,15 +589,19 @@ class App:
     def undo(self):
         self.cancel()
         if self.editor and self.editor.undo():
+            self.thumbs.clear()
             self._refresh()
             self.status.set("Undone.")
 
     def turn(self, by):
         if self.editor and self.finish() and 0 <= self.page + by < self.editor.doc.page_count:
-            self.page += by
-            self._refresh()
-            self.canvas.yview_moveto(0)
-            self._hint()
+            self.show(self.page + by)
+
+    def show(self, page):
+        self.page = page
+        self._refresh()
+        self.canvas.yview_moveto(0)
+        self._hint()
 
     def set_zoom(self, zoom):
         if self.editor and self.finish():
@@ -446,11 +670,20 @@ def selftest(folder):
         reader = Editor(source)
         assert reader.read_scan(0) and any("Smith" in u.text for u in reader.units(0))
         lines.append("scan ok")
+        locked = os.path.join(folder, "locked.pdf")
+        doc.new_page().insert_text((72, 100), "Second page")
+        doc.save(locked, encryption=pymupdf.PDF_ENCRYPT_AES_256, user_pw="test", owner_pw="test")
+        pages = Editor(locked, "test")
+        pages.arrange([1])
+        pages.save(copy)
+        kept = Editor(copy, "test").doc
+        assert kept.page_count == 1 and "Second page" in kept[0].get_text() and pymupdf.open(copy).needs_pass
+        lines.append("pages ok")
     except Exception as e:
         lines.append(f"FAILED {type(e).__name__}: {e}")
     with open(os.path.join(folder, "selftest.txt"), "w") as f:
         f.write("\n".join(lines))
-    return 0 if lines[-1] == "scan ok" else 1
+    return 0 if lines[-1] == "pages ok" else 1
 
 
 def main():

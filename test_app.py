@@ -25,10 +25,13 @@ def app(root, tmp_path):
         page.insert_text((x, y), text)
     doc.new_page().insert_text((72, 100), "Second page")
     doc.save(tmp_path / "in.pdf")
+    errors = []
+    root.report_callback_exception = lambda *error: errors.append(error)  # tkinter only prints these
     app = App(root)
     app.open(str(tmp_path / "in.pdf"))
     root.update()
     yield app
+    assert not errors, errors
     for child in root.winfo_children():
         child.destroy()
 
@@ -124,3 +127,148 @@ def test_add_paragraph_keyboard_and_pages(app):
     app.box.insert("end", " and more")
     app.turn(1)  # applies the open box first
     assert "and more" in app.editor.doc[0].get_text() and "Second page" in page_text(app)
+
+
+def names(app):
+    return [page.get_text().split()[0] for page in app.editor.doc]
+
+
+@pytest.fixture
+def many(app, tmp_path):
+    doc = pymupdf.open()
+    for i in range(5):
+        doc.new_page().insert_text((72, 100), f"P{i} text")
+    doc.save(tmp_path / "many.pdf")
+    app.open(str(tmp_path / "many.pdf"))
+    app.root.update()
+    return app
+
+
+def drag(app, start, end_row, after=False):
+    t = app.pages
+    t.yview_moveto(0)
+    app.root.update()
+    _, y, _, h = t.bbox(str(start))
+    _, y2, _, h2 = t.bbox(str(end_row))
+    goal = y2 + (h2 - 4 if after else 4)
+    t.event_generate("<Button-1>", x=20, y=y + h // 2)
+    t.event_generate("<B1-Motion>", x=20, y=y + h // 2 + 20)
+    t.event_generate("<B1-Motion>", x=20, y=goal)
+    t.event_generate("<ButtonRelease-1>", x=20, y=goal)
+    app.root.update()
+
+
+def test_page_list_follows_and_drags(many):
+    app = many
+    assert len(app.pages.get_children()) == 5 and 0 in app.thumbs
+    drag(app, 0, 2, after=True)
+    assert names(app) == ["P1", "P2", "P0", "P3", "P4"] and app.page == 2 and app._chosen() == [2]
+    app.undo()
+    app._select([0, 1])
+    app.root.update()
+    drag(app, 1, 3, after=True)  # both chosen pages move
+    assert names(app) == ["P2", "P3", "P0", "P1", "P4"] and app._chosen() == [2, 3]
+
+
+@pytest.mark.parametrize("below", [-15, -1, 40])
+def test_dropping_at_the_bottom_edge(many, tmp_path, below):
+    app = many
+    app.editor.insert(str(tmp_path / "many.pdf"), 5)
+    app.editor.insert(str(tmp_path / "many.pdf"), 5)
+    app._refresh()
+    app._select([0])
+    app.root.update()
+    t = app.pages
+    y = t.winfo_height() + below
+    t.event_generate("<Button-1>", x=20, y=40)
+    t.event_generate("<B1-Motion>", x=20, y=80)
+    t.event_generate("<B1-Motion>", x=20, y=y)
+    app.root.update()
+    lowest = max(int(r) for r in t.get_children() if t.bbox(r))
+    t.event_generate("<ButtonRelease-1>", x=20, y=y)
+    app.root.update()
+    assert 0 < app.page <= lowest + 1 < 14  # lands by the pages in view, not at the end of the document
+
+
+def test_clicking_a_page_opens_it(many):
+    app = many
+    app.pages.yview_moveto(0)
+    app.root.update()
+    _, y, _, h = app.pages.bbox("1")
+    app.pages.event_generate("<Button-1>", x=20, y=y + h // 2)
+    app.pages.event_generate("<ButtonRelease-1>", x=20, y=y + h // 2)
+    app.root.update()
+    assert app.page == 1 and any("P1" in t.text for t in app.targets) and not app.editor.dirty
+
+
+def test_shift_rotate_delete(many, monkeypatch):
+    app = many
+    app._select([1])
+    app.root.update()
+    app.shift_pages(1)
+    assert names(app) == ["P0", "P2", "P1", "P3", "P4"] and app.page == 2
+    app.shift_pages(-1)
+    app.shift_pages(-1)
+    app.shift_pages(-1)  # already first
+    assert names(app)[0] == "P1" and app.page == 0
+    app.rotate_pages()
+    assert app.editor.doc[0].rect.width > app.editor.doc[0].rect.height
+    app._select([3, 4])
+    app.root.update()
+    app.delete_pages()
+    assert len(app.pages.get_children()) == 3 and app.page == 2
+    shown = []
+    monkeypatch.setattr(window.messagebox, "showwarning", lambda *a, **k: shown.append(a))
+    app._select([0, 1, 2])
+    app.root.update()
+    app.delete_pages()
+    assert shown and app.editor.doc.page_count == 3
+
+
+def test_add_locked_pdf_then_undo(many, monkeypatch, tmp_path):
+    app = many
+    doc = pymupdf.open()
+    for i in range(2):
+        doc.new_page().insert_text((72, 100), f"L{i}")
+    doc.save(tmp_path / "locked.pdf", encryption=pymupdf.PDF_ENCRYPT_AES_256, user_pw="pw", owner_pw="pw")
+    answers = ["nope", "pw"]
+    monkeypatch.setattr(window.filedialog, "askopenfilename", lambda **k: str(tmp_path / "locked.pdf"))
+    monkeypatch.setattr(window.simpledialog, "askstring", lambda *a, **k: answers.pop(0))
+    app._select([4])
+    app.root.update()
+    app.add_pdf()
+    app.root.update()
+    assert names(app)[5:] == ["L0", "L1"] and app._chosen() == [5, 6] and app.page == 5 and not answers
+    app.undo()
+    app.root.update()
+    assert app.page == 4 and len(app.pages.get_children()) == 5
+    monkeypatch.setattr(window.simpledialog, "askstring", lambda *a, **k: None)
+    app.add_pdf()
+    assert app.editor.doc.page_count == 5
+    app.open(str(tmp_path / "locked.pdf"))  # giving up on the password keeps the open file
+    assert app.editor.doc.page_count == 5
+
+
+def test_extract(many, monkeypatch, tmp_path):
+    monkeypatch.setattr(window.filedialog, "asksaveasfilename", lambda **k: str(tmp_path / k["initialfile"]))
+    many._select([1, 3])
+    many.root.update()
+    many.extract_pages()
+    assert [p.get_text().split()[0] for p in pymupdf.open(tmp_path / "many-pages.pdf")] == ["P1", "P3"]
+
+
+def test_open_typing_box_is_applied_before_page_changes(many):
+    app = many
+    app._edit(app.targets[0])
+    app.box.delete(0, "end")
+    app.box.insert(0, "Edited")
+    app.pages.selection_set("2")
+    app.root.update()
+    assert app.page == 2 and names(app)[0] == "Edited"
+
+
+def test_buttons_use_the_open_page_when_none_is_chosen(many):
+    many.pages.selection_set()
+    many.root.update()
+    many.delete_pages()
+    assert names(many) == ["P1", "P2", "P3", "P4"]

@@ -28,6 +28,10 @@ class PdfError(Exception):
     """The message is shown to the user as is."""
 
 
+class NeedsPassword(PdfError):
+    """Opening again with the right password will work."""
+
+
 @dataclass
 class Unit:
     """One clickable piece of text."""
@@ -286,24 +290,30 @@ def _scan_colours(page, rect):
 # ---------- the document ----------
 
 class Editor:
-    def __init__(self, path):
+    def __init__(self, path, password=""):
         self.path = os.fspath(path)
+        self.sources = [self.path]  # files that must never be saved over
+        self.password = password  # kept in memory only
         try:
             with open(path, "rb") as f:
                 self.doc = pymupdf.open(stream=f.read(), filetype="pdf")
-            locked = self.doc.needs_pass or not self.doc.permissions & pymupdf.PDF_PERM_MODIFY
-            if not locked and not self.doc.page_count:
+            self.protected = bool(self.doc.metadata and self.doc.metadata.get("encryption")) or bool(self.doc.needs_pass)
+            opened = self.doc.authenticate(password) if password else not self.doc.needs_pass
+            if opened and not self.doc.page_count:
                 raise ValueError("no pages")
         except OSError as e:
             raise PdfError(f"Could not open the file: {e.strerror or e}") from e
         except Exception as e:
             raise PdfError("This file is damaged or is not a PDF.") from e
-        if locked:
-            raise PdfError("This PDF is protected with a password, so it cannot be edited.")
+        if password and not opened:
+            raise NeedsPassword("That password is not right.")
+        if not opened:
+            raise NeedsPassword("This PDF is protected with a password.")
+        if not self.doc.permissions & pymupdf.PDF_PERM_MODIFY:
+            raise NeedsPassword("The owner of this PDF has blocked editing. The owner password is needed to change it.")
         self.signed = self.doc.get_sigflags() > 0
         for page in self.doc:
-            if page.rotation:
-                page.remove_rotation()  # so positions match what the user sees
+            _straighten(page)
         self.ocr = {}
         self.history = []
         self.saved = 0  # history length at the last save
@@ -314,10 +324,11 @@ class Editor:
         return self.steps != self.saved
 
     @contextlib.contextmanager
-    def _change(self, number):
-        before = (self.doc.tobytes(), {k: list(v) for k, v in self.ocr.items()})
+    def _change(self, number=None):
+        """One undoable step on a page, or on the whole document. Any failure puts everything back."""
+        before = (self.doc.tobytes(encryption=pymupdf.PDF_ENCRYPT_KEEP), {k: list(v) for k, v in self.ocr.items()})
         try:
-            yield self.doc[number]
+            yield self.doc if number is None else self.doc[number]
         except Exception as e:
             self._restore(before)
             if isinstance(e, PdfError):
@@ -329,7 +340,7 @@ class Editor:
         self.steps += 1
 
     def _restore(self, state):
-        self.doc = pymupdf.open(stream=state[0], filetype="pdf")
+        self.doc = _load(state[0], self.password)
         self.ocr = state[1]
 
     def undo(self):
@@ -611,36 +622,175 @@ class Editor:
         self.ocr[number] = found
         return len(found)
 
+    # ----- pages -----
+
+    def arrange(self, order):
+        """Put pages in this order; pages left out are deleted."""
+        if not order:
+            raise PdfError("A PDF needs at least one page, so nothing was deleted.")
+        with self._change() as doc:
+            _arrange(doc, order)
+            self.ocr = {new: self.ocr[old] for new, old in enumerate(order) if old in self.ocr}
+
+    def rotate(self, pages):
+        """Turn pages a quarter to the right."""
+        with self._change() as doc:
+            for number in pages:
+                doc[number].set_rotation(90)
+                _straighten(doc[number])
+                self.ocr.pop(number, None)
+
+    def insert(self, path, at, password=""):
+        """Put another PDF's pages before page number at. Returns (how many, note)."""
+        other = Editor(path, password)
+        count = other.doc.page_count
+        with self._change() as doc:
+            # Pages arrive already straightened, because Editor opened them.
+            doc.insert_pdf(other.doc, start_at=at if at < doc.page_count else -1)
+            self.ocr = {n + count if n >= at else n: units for n, units in self.ocr.items()}
+        self.sources.append(other.path)
+        if other.protected and not self.protected:
+            return count, "The added file had a password, but the copy you save will not."
+        return count, ""
+
     # ----- saving -----
 
     def save(self, path):
+        self._write(path, self.doc)
+        self.saved = self.steps
+
+    def extract(self, pages, path):
+        """Save only these pages as a new PDF, with the same protection."""
+        part = _load(self.doc.tobytes(encryption=pymupdf.PDF_ENCRYPT_KEEP), self.password)
+        try:
+            _arrange(part, pages)
+        except Exception as e:
+            raise PdfError(f"Those pages could not be extracted. ({e})") from e
+        self._write(path, part)
+
+    def _write(self, path, doc):
         path = os.fspath(path)
         temp = None
         try:
-            if os.path.exists(path) and os.path.exists(self.path) and os.path.samefile(path, self.path):
-                raise PdfError("That is the original file. Choose another name so the original is kept.")
+            for source in self.sources:
+                if os.path.exists(path) and os.path.exists(source) and os.path.samefile(path, source):
+                    raise PdfError("That is the original file. Choose another name so the original is kept.")
             handle, temp = tempfile.mkstemp(suffix=".tmp", dir=os.path.dirname(os.path.abspath(path)))
             with os.fdopen(handle, "wb") as f:
-                f.write(_compact(self.doc))
+                f.write(_compact(doc, self.password))
             os.replace(temp, path)
         except OSError as e:
             if temp:
                 with contextlib.suppress(OSError):
                     os.remove(temp)
             raise PdfError(f"Could not save there: {e.strerror or e}. Is the file open in another program?") from e
-        self.saved = self.steps
 
 
-def _compact(doc):
+def _straighten(page):
+    """Store a turned page upright, looking the same, so positions match what the user sees."""
+    if not page.rotation:
+        return
+    full, seen = page.mediabox, page.cropbox
+    if seen != full:
+        # remove_rotation() ignores cropping, so make the visible part the whole page first.
+        page.set_mediabox(pymupdf.Rect(seen.x0, full.y1 - seen.y1, seen.x1, full.y1 - seen.y0))
+    doc, turn = page.parent, page.rotation
+    for xref in [w.xref for w in page.widgets()]:
+        kind, angle = doc.xref_get_key(xref, "MK/R")  # a field's own direction, counted the other way round
+        doc.xref_set_key(xref, "MK/R", str(((int(angle) if kind == "int" else 0) - turn) % 360))
+    page.remove_rotation()
+    box = " ".join(f"{v:g}" for v in page.mediabox)
+    doc.xref_set_key(page.xref, "CropBox", f"[{box}]")  # or one inherited from the document applies
+
+
+def _load(data, password):
+    doc = pymupdf.open(stream=data, filetype="pdf")
+    if password:
+        doc.authenticate(password)
+    return doc
+
+
+def _own_settings(doc, xref):
+    """Copy onto a page what it takes from its group, as moving it can change its group. Returns its groups."""
+    groups = set()
+    for key in ("Resources", "MediaBox", "CropBox", "Rotate"):
+        at = xref
+        for _ in range(50):  # a damaged file could loop
+            kind, value = doc.xref_get_key(at, key)
+            if kind != "null":
+                if at != xref:
+                    doc.xref_set_key(xref, key, value)
+                break
+            kind, parent = doc.xref_get_key(at, "Parent")
+            if kind != "xref":
+                break
+            at = int(parent.split()[0])
+            groups.add(at)
+    return groups
+
+
+def _listed(doc, number):
+    """The pictures and drawings a page may use, whether or not it does."""
+    return {item[0] for item in doc.get_page_images(number) + doc.get_page_xobjects(number)}
+
+
+def _arrange(doc, order):
+    """Keep only the pages in order, in that order.
+
+    Not doc.select(), which breaks fillable forms.
+    """
+    groups = set().union(*(_own_settings(doc, page.xref) for page in doc))
+    for group in groups:
+        doc.xref_set_key(group, "Resources", "null")  # every page has its own now
+    gone = [i for i in range(doc.page_count) if i not in set(order)]
+    if gone:
+        lost = set().union(*(_listed(doc, i) for i in gone))
+        for i in set(order):
+            # Some files list every picture for every page, which would keep deleted ones in the file.
+            if _listed(doc, i) & lost - {im["xref"] for im in doc[i].get_image_info(xrefs=True)}:
+                doc[i].clean_contents()
+        marks = doc.get_toc(simple=False)
+        kept, level = [], 0
+        for mark in marks:
+            if mark[2] - 1 not in gone:
+                level = mark[0] = min(mark[0], level + 1)
+                kept.append(mark)
+        if len(kept) < len(marks):
+            doc.set_toc(kept)
+        refs = {}
+        for i in reversed(gone):
+            page = doc[i]
+            widget = page.first_widget
+            while widget:
+                widget = page.delete_widget(widget)
+            refs[f"{page.xref} 0 R"] = page.xref
+            page = None
+            doc.delete_page(i)
+        # Bookmarks, links and reading aids can still point at a deleted page and keep it in the file.
+        for xref in range(1, doc.xref_length()):
+            with contextlib.suppress(Exception):
+                if doc.xref_get_key(xref, "Pg")[1] in refs:
+                    doc.update_object(xref, f"<</Type/StructElem/S/NonStruct/P {doc.xref_get_key(xref, 'P')[1]}>>")
+        for xref in refs.values():
+            doc.update_object(xref, "<<>>")
+    now = [i for i in range(doc.page_count + len(gone)) if i not in set(gone)]
+    for place, wanted in enumerate(order):
+        at = now.index(wanted)
+        if at != place:
+            doc.move_page(at, place)
+            now.insert(place, now.pop(at))
+
+
+def _compact(doc, password):
     """The finished file, with unused letters cut from fonts if that changes nothing visible."""
-    whole = doc.tobytes(garbage=4, deflate=True)
+    whole = doc.tobytes(garbage=4, deflate=True, encryption=pymupdf.PDF_ENCRYPT_KEEP)
     if doc.page_count > 30:  # shortcut: comparing every page is slow, compare only pages using changed fonts if size matters
         return whole
     with contextlib.suppress(Exception):
-        trimmed = pymupdf.open(stream=whole, filetype="pdf")
+        trimmed = _load(whole, password)
         trimmed.subset_fonts()
-        small = trimmed.tobytes(garbage=4, deflate=True)
-        after = pymupdf.open(stream=small, filetype="pdf")
+        small = trimmed.tobytes(garbage=4, deflate=True, encryption=pymupdf.PDF_ENCRYPT_KEEP)
+        after = _load(small, password)
         if len(small) < len(whole) and all(
             a.get_text() == b.get_text() and a.get_pixmap(dpi=100).samples == b.get_pixmap(dpi=100).samples
             for a, b in zip(doc, after)
