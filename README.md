@@ -4,6 +4,8 @@ A small, free Windows app for changing text in PDF files. It works offline, and 
 
 **Download:** get `PDF Editor.exe` from the [latest release](../../releases/latest) and double-click it. There is nothing to install. The app is not signed, so Windows may show an "unknown publisher" warning the first time.
 
+![Changing the pick-up date on an order by typing over it](screenshots/edit.png)
+
 ## What it does
 
 - **Edit text:** click a word, date or number, type the new one, press Enter. The old text is removed from the page, not covered up.
@@ -12,6 +14,10 @@ A small, free Windows app for changing text in PDF files. It works offline, and 
 - **Form fields:** fill in text boxes, tick boxes and drop-downs.
 - **Totals:** when a number changes, it offers to update the sums that depend on it. Nothing changes without your yes.
 - **Scans:** reads scanned pages with the text recognition built into Windows, so words in a picture can be changed too.
+
+| Totals follow your change, if you agree | Scanned pages can be edited too |
+|---|---|
+| ![A list of old and new totals with tick boxes](screenshots/totals.png) | ![Changing a name on a scanned page](screenshots/scan.png) |
 
 Only change documents you have the right to change.
 
