@@ -501,7 +501,9 @@ class Editor:
         self.password = password  # kept in memory only
         try:
             with open(path, "rb") as f:
-                self.doc = pymupdf.open(stream=f.read(), filetype="pdf")
+                data = f.read()
+            self.size = len(data)
+            self.doc = pymupdf.open(stream=data, filetype="pdf")
             self.protected = bool(self.doc.metadata and self.doc.metadata.get("encryption")) or bool(self.doc.needs_pass)
             opened = self.doc.authenticate(password) if password else not self.doc.needs_pass
             if opened and not self.doc.page_count:
@@ -516,6 +518,8 @@ class Editor:
             raise NeedsPassword("This PDF is protected with a password.")
         if not self.doc.permissions & pymupdf.PDF_PERM_MODIFY:
             raise NeedsPassword("The owner of this PDF has blocked editing. The owner password is needed to change it.")
+        self.owner = not self.protected or bool(self.doc.authenticate(password) & 4)
+        self.lock = None  # for saved copies: None keeps the protection, "" removes it, else the new password
         self.signed = self.doc.get_sigflags() > 0
         for page in self.doc:
             _straighten(page)
@@ -531,7 +535,8 @@ class Editor:
     @contextlib.contextmanager
     def _change(self, number=None):
         """One undoable step on a page, or on the whole document. Any failure puts everything back."""
-        before = (self.doc.tobytes(encryption=pymupdf.PDF_ENCRYPT_KEEP), {k: list(v) for k, v in self.ocr.items()})
+        before = (self.doc.tobytes(encryption=pymupdf.PDF_ENCRYPT_KEEP), {k: list(v) for k, v in self.ocr.items()},
+                  self.lock)
         try:
             yield self.doc if number is None else self.doc[number]
         except Exception as e:
@@ -546,7 +551,7 @@ class Editor:
 
     def _restore(self, state):
         self.doc = _load(state[0], self.password)
-        self.ocr = state[1]
+        self.ocr, self.lock = state[1:]
 
     def undo(self):
         if not self.history:
@@ -1160,15 +1165,85 @@ class Editor:
             doc.insert_pdf(other.doc, start_at=at if at < doc.page_count else -1)
             self.ocr = {n + count if n >= at else n: units for n, units in self.ocr.items()}
         self.sources.append(other.path)
-        if other.protected and not self.protected:
+        if other.protected and not self.copy_protected:
             return count, "The added file had a password, but the copy you save will not."
         return count, ""
 
     # ----- saving -----
 
+    @property
+    def copy_protected(self):
+        """Will a saved copy ask for a password?"""
+        return self.protected if self.lock is None else bool(self.lock)
+
+    def set_password(self, new, owner=""):
+        """Give saved copies a new password, or none if new is empty."""
+        if len(new.encode()) > 40:
+            raise PdfError("That password is too long. Use 40 characters or fewer.")
+        if not self.owner:
+            check = pymupdf.open(stream=self.doc.tobytes(encryption=pymupdf.PDF_ENCRYPT_KEEP))
+            if not check.authenticate(owner) & 4:
+                raise NeedsPassword("That password is not right." if owner else
+                                    "Only the owner password can change or remove this file's protection.")
+        with self._change():
+            self.lock = new
+            self.owner = True
+
     def save(self, path):
         self._write(path, self.doc)
         self.saved = self.steps
+
+    def save_smaller(self, path, dots):
+        """Save a copy with pictures reduced to this many dots per inch. Returns (size before, new size)."""
+        normal = _compact(self.doc, self.password)
+        before = max(self.size, len(normal))  # pictures may have been added since it was opened
+        try:
+            small = _load(normal, self.password)
+            _shrink_pictures(small, dots)
+            versions = [_load(normal, self.password)] + [small] * _looks_like(self.doc, small)
+            data = min((self._locked(_compact(doc, self.password), use_objstms=1) for doc in versions), key=len)
+            again = _load(data, self.password if self.lock is None else self.lock)
+            same = again.page_count == self.doc.page_count and all(
+                a.get_text() == b.get_text() for a, b in zip(self.doc, again))
+        except Exception as e:
+            raise PdfError(f"This file could not be made smaller, so nothing was saved. ({e})") from e
+        if not same:
+            raise PdfError("The smaller copy lost some text, so nothing was saved.")
+        if len(data) > 0.95 * before:
+            raise PdfError("This file is already about as small as it can be, so nothing was saved.")
+        self._put(path, data)
+        return before, len(data)
+
+    def _locked(self, data, **options):
+        """Give finished data the protection chosen for saved copies."""
+        if self.lock is None and not options:
+            return data
+        how = dict(encryption=pymupdf.PDF_ENCRYPT_KEEP)
+        if self.lock is not None:
+            how = dict(encryption=pymupdf.PDF_ENCRYPT_NONE)
+        if self.lock:
+            how = dict(encryption=pymupdf.PDF_ENCRYPT_AES_256, user_pw=self.lock, owner_pw=self.lock, permissions=-1)
+        return _load(data, self.password).tobytes(garbage=4, deflate=True, **how, **options)
+
+    def save_pictures(self, pages, folder, kind, dots):
+        """Save pages as png or jpg files in a new folder inside folder. Returns the new folder."""
+        name = os.path.splitext(os.path.basename(self.path))[0]
+        try:
+            for n in itertools.count(1):
+                new = os.path.join(folder, f"{name}-pictures" + (f" ({n})" if n > 1 else ""))
+                if not os.path.exists(new):
+                    break
+            os.mkdir(new)
+            for number in pages:
+                page = self.doc[number]
+                most = 72 * 12000 / max(page.rect.width, page.rect.height)  # a huge plan could fill the memory
+                pix = page.get_pixmap(dpi=max(1, round(min(dots, most))), alpha=False)
+                data = pix.tobytes("png") if kind == "png" else pix.tobytes("jpeg", jpg_quality=90)
+                with open(os.path.join(new, f"{name}-page-{number + 1:0{len(str(self.doc.page_count))}}.{kind}"), "wb") as f:
+                    f.write(data)
+        except OSError as e:
+            raise PdfError(f"Could not save there: {e.strerror or e}") from e
+        return new
 
     def extract(self, pages, path):
         """Save only these pages as a new PDF, with the same protection."""
@@ -1180,21 +1255,63 @@ class Editor:
         self._write(path, part)
 
     def _write(self, path, doc):
-        path = os.fspath(path)
-        temp = None
+        self._put(path, self._locked(_compact(doc, self.password)))
+
+    def _put(self, path, data):
+        _refuse_original(path, self.sources)
+        _write_file(path, data)
+
+
+def _refuse_original(path, sources):
+    for source in sources:
+        if os.path.exists(path) and os.path.exists(source) and os.path.samefile(path, source):
+            raise PdfError("That is the original file. Choose another name so the original is kept.")
+
+
+def _write_file(path, data):
+    """Write all of it or nothing."""
+    path = os.fspath(path)
+    temp = None
+    try:
+        handle, temp = tempfile.mkstemp(suffix=".tmp", dir=os.path.dirname(os.path.abspath(path)))
+        with os.fdopen(handle, "wb") as f:
+            f.write(data)
+        os.replace(temp, path)
+    except OSError as e:
+        if temp:
+            with contextlib.suppress(OSError):
+                os.remove(temp)
+        raise PdfError(f"Could not save there: {e.strerror or e}. Is the file open in another program?") from e
+
+
+def pictures_to_pdf(paths, path, sources=()):
+    """Make a new PDF with each picture on an A4 page of its own, never over one of the sources."""
+    _refuse_original(path, sources)
+    doc = pymupdf.open()
+
+    def page_for(wide, high):
+        w, h = (595, 842) if high >= wide else (842, 595)
+        times = min(w / wide, h / high, 1)  # small pictures are not blown up
+        x, y = (w - wide * times) / 2, (h - high * times) / 2
+        return doc.new_page(width=w, height=h), pymupdf.Rect(x, y, w - x, h - y)
+    for file in paths:
         try:
-            for source in self.sources:
-                if os.path.exists(path) and os.path.exists(source) and os.path.samefile(path, source):
-                    raise PdfError("That is the original file. Choose another name so the original is kept.")
-            handle, temp = tempfile.mkstemp(suffix=".tmp", dir=os.path.dirname(os.path.abspath(path)))
-            with os.fdopen(handle, "wb") as f:
-                f.write(_compact(doc, self.password))
-            os.replace(temp, path)
-        except OSError as e:
-            if temp:
-                with contextlib.suppress(OSError):
-                    os.remove(temp)
-            raise PdfError(f"Could not save there: {e.strerror or e}. Is the file open in another program?") from e
+            if os.path.splitext(file)[1].lower() in (".tif", ".tiff"):  # can hold several pages
+                many = pymupdf.open(file)
+                if many.page_count > 1:
+                    many = pymupdf.open(stream=many.convert_to_pdf())
+                    for i in range(many.page_count):
+                        page, box = page_for(many[i].rect.width, many[i].rect.height)
+                        page.show_pdf_page(box, many, i)
+                    continue
+            data, turned, wide, high = _read_picture(file)
+        except PdfError as e:
+            raise PdfError(f"{os.path.basename(file)}: {e}") from e
+        except Exception as e:
+            raise PdfError(f"{os.path.basename(file)}: That file is not a picture this app can read.") from e
+        page, box = page_for(wide, high)
+        page.insert_image(box, stream=data, rotate=turned)
+    _write_file(path, doc.tobytes(garbage=4, deflate=True))
 
 
 def _straighten(page):
@@ -1379,6 +1496,40 @@ def _arrange(doc, order):
         if at != place:
             doc.move_page(at, place)
             now.insert(place, now.pop(at))
+
+
+def _shrink_pictures(doc, dots):
+    how = pymupdf.mupdf.PdfImageRewriterOptions()
+    for kind in ("color_lossy", "color_lossless", "gray_lossy", "gray_lossless"):
+        for name, value in [("recompress_method", pymupdf.mupdf.FZ_RECOMPRESS_JPEG),
+                            ("recompress_quality", "80" if dots > 120 else "65"),
+                            ("subsample_method", pymupdf.mupdf.FZ_SUBSAMPLE_BICUBIC),  # the other one only halves
+                            ("subsample_threshold", round(dots * 1.1)), ("subsample_to", dots)]:
+            setattr(how, f"{kind}_image_{name}", value)
+    # Pure black and white scans keep every dot: with fewer, small letters cannot be read.
+    how.bitonal_image_recompress_method = pymupdf.mupdf.FZ_RECOMPRESS_FAX
+    # Print (CMYK) photos come out spoiled, so they are disguised as a kind that is left alone.
+    aside = {}
+    for page in doc:
+        for xref, *_, coding, _ in page.get_images(full=True):
+            if xref not in aside and coding == "DCTDecode" and doc.extract_image(xref)["colorspace"] == 4:
+                aside[xref] = [(key, doc.xref_get_key(xref, key)[1]) for key in ("Mask", "SMask")]
+                doc.xref_set_key(xref, "SMask", "null")
+                doc.xref_set_key(xref, "Mask", "[0 0 0 0 0 0 0 0]")
+    doc.rewrite_images(options=how)
+    for xref, keys in aside.items():
+        for key, value in keys:
+            doc.xref_set_key(xref, key, value)
+
+
+def _looks_like(one, two):
+    """Do all pages look the same from a distance? Lost detail is fine, changed colours are not."""
+    for a, b in zip(one, two):
+        if a.get_images():
+            a, b = (page.get_pixmap(dpi=24, alpha=False).samples for page in (a, b))
+            if len(a) != len(b) or sum(abs(x - y) > 60 for x, y in zip(a, b)) > 0.002 * len(a):
+                return False
+    return True
 
 
 def _compact(doc, password):

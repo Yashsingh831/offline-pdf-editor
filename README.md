@@ -1,6 +1,6 @@
 # PDF Editor
 
-A small, free Windows app for editing PDF files: change text, organise pages, add comments and black out private details. It works offline, and it never changes your original file: edits are saved as a copy.
+A small, free Windows app for editing PDF files: change text, organise pages, add comments, black out private details and set passwords. It works offline, and it never changes your original file: edits are saved as a copy.
 
 **Download:** get `PDF Editor.exe` from the [latest release](../../releases/latest) and double-click it. There is nothing to install. The app is not signed, so Windows may show an "unknown publisher" warning the first time.
 
@@ -18,7 +18,9 @@ A small, free Windows app for editing PDF files: change text, organise pages, ad
 - **Draw:** freehand lines, straight lines, arrows, boxes and circles.
 - **Watermark and page numbers:** add them to every page at once.
 - **Black out:** drag a box over private details. The text and picture parts under it are removed from the copy, not just covered.
-- **Passwords:** open protected files with the password. The copy keeps the same protection.
+- **Passwords:** open protected files, and set, change or remove the password on the copy you save.
+- **Smaller files:** save a copy with lighter pictures.
+- **Pictures and PDFs:** save pages as PNG or JPG pictures, or turn pictures into a PDF.
 - **Totals:** when a number changes, it offers to update the sums that depend on it. Nothing changes without your yes.
 - **Scans:** reads scanned pages with the text recognition built into Windows, so words in a picture can be changed too.
 
@@ -30,7 +32,9 @@ A small, free Windows app for editing PDF files: change text, organise pages, ad
 |---|---|
 | ![A list of old and new totals with tick boxes](screenshots/totals.png) | ![Changing a name on a scanned page](screenshots/scan.png) |
 
-![Combining, reordering and rotating pages: a list of small page pictures with two pages chosen](screenshots/pages.png)
+| Combine, reorder and rotate pages | Lock a copy with a password |
+|---|---|
+| ![A list of small page pictures with two pages chosen](screenshots/pages.png) | ![Typing a new password twice](screenshots/protect.png) |
 
 Only change documents you have the right to change.
 
@@ -42,6 +46,8 @@ Only change documents you have the right to change.
 - Black out works on one place at a time. It warns when it finds the same words elsewhere in the file, but it cannot remove them from bookmarks or the document title, and it does not check words inside pictures or attached files. Check the copy before you share it.
 - A watermark or page numbers can be undone until you close the file, not after. Page numbers do not follow later reordering.
 - Some pictures cannot be moved, such as full-page scans.
+- A forgotten password cannot be recovered. Removing a file's protection needs its password.
+- In a smaller copy, pictures and scanned pages lose some detail. Print (CMYK) photos and pure black and white scans are left as they are.
 - Totals are checked one page at a time.
 - Editing a digitally signed PDF makes the signature invalid in the copy.
 

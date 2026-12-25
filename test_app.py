@@ -50,9 +50,21 @@ def click(app, text):
 def type_in(app, text, key="<Return>"):
     app.box.delete(0, "end")
     app.box.insert(0, text)
-    app.box.focus_force()
-    app.box.event_generate(key)
-    app.root.update()
+    press(app, app.box, key)
+
+
+def press(app, widget, key):
+    """Press a key. It is lost if someone clicks another program at that moment, so then press again."""
+    arrived = []
+    widget.bindtags(("arrived", *widget.bindtags()))  # first, as the app's own handler may close the widget
+    widget.bind_class("arrived", key, lambda e: arrived.append(e))
+    for _ in range(20):
+        widget.focus_force()
+        widget.event_generate(key)
+        app.root.update()
+        if arrived:
+            return
+    raise AssertionError("another program kept the keyboard")
 
 
 def page_text(app):
@@ -307,9 +319,7 @@ def test_comment_add_change_delete(app):
     use(app, "comment")
     pull(app, (300, 300), (300, 300))
     app.box.insert("1.0", "Please check")
-    app.box.focus_force()
-    app.box.event_generate("<Control-Return>")
-    app.root.update()
+    press(app, app.box, "<Control-Return>")
     assert [t.text for t in app.targets] == ["Please check"]
     for text, left in (("Checked", ["Checked"]), ("", [])):
         pull(app, (305, 305), (305, 305))
@@ -364,9 +374,7 @@ def test_move_resize_replace_delete_a_picture(app, tmp_path, monkeypatch):
     pull(app, (x, y), (x, y))
     app._replace_picture()
     assert len(app.editor.doc[0].get_image_info()) == 1 and app.hot is not None
-    app.canvas.focus_force()
-    app.canvas.event_generate("<Delete>")
-    app.root.update()
+    press(app, app.canvas, "<Delete>")
     assert app.editor.doc[0].get_image_info() == [] and app.editor.doc.page_count == 2
 
 
@@ -422,3 +430,69 @@ def test_the_new_picture_is_chosen_not_an_older_twin(app, tmp_path, monkeypatch)
     use(app, "picture")
     pull(app, (300, 400), (400, 450))
     assert abs(app.hot.rect.x0 - 300) < 3 and abs(app.hot.rect.y0 - 400) < 3
+
+
+def pick(app, label):
+    """Choose from the menu, if it is not greyed out."""
+    app._update_menu()
+    app.menu.invoke(label)
+    app.root.update()
+
+
+def test_password_from_the_menu(app, tmp_path, monkeypatch):
+    warned = []
+    monkeypatch.setattr(window.messagebox, "showwarning", lambda *a, **k: warned.append(a[1]))
+    pick(app, "Remove password...")  # greyed out
+    for typed in (["one", "two"], ["", ""]):
+        monkeypatch.setattr(app, "_form", lambda *a: typed)
+        pick(app, "Set password...")
+    assert "not the same" in warned[0] and "first" in warned[1] and not app.editor.dirty
+    monkeypatch.setattr(app, "_form", lambda *a: ["same", "same"])
+    pick(app, "Set password...")
+    app.editor.save(tmp_path / "o.pdf")
+    assert pymupdf.open(tmp_path / "o.pdf").needs_pass and "ask for this password" in app.status.get()
+    pick(app, "Remove password...")
+    assert not app.editor.copy_protected
+
+
+def test_owner_password_is_asked_for(app, tmp_path, monkeypatch):
+    app.editor.doc.save(tmp_path / "p.pdf", encryption=pymupdf.PDF_ENCRYPT_AES_256, user_pw="", owner_pw="boss")
+    app.open(str(tmp_path / "p.pdf"))
+    replies = ["wrong", "boss"]
+    monkeypatch.setattr(window.simpledialog, "askstring", lambda *a, **k: replies.pop(0))
+    pick(app, "Remove password...")
+    assert replies == [] and not app.editor.copy_protected
+    app.undo()
+    app.editor.owner = False
+    monkeypatch.setattr(window.simpledialog, "askstring", lambda *a, **k: None)
+    pick(app, "Remove password...")
+    assert app.editor.copy_protected
+
+
+def test_pages_to_pictures_and_back(app, tmp_path, monkeypatch):
+    monkeypatch.setattr(app, "_form", lambda title, rows, yes, note="": [r[1] for r in rows])
+    monkeypatch.setattr(window.filedialog, "askdirectory", lambda **k: str(tmp_path))
+    pick(app, "Save pages as pictures...")
+    folder = tmp_path / "in-pictures"
+    files = sorted(folder.iterdir())
+    assert [f.name for f in files] == ["in-page-1.png", "in-page-2.png"] and "2 pictures" in app.status.get()
+    monkeypatch.setattr(window.filedialog, "askopenfilenames", lambda **k: tuple(str(f) for f in reversed(files)))
+    original, warned = app.editor.path, []
+    before = open(original, "rb").read()
+    monkeypatch.setattr(window.messagebox, "showwarning", lambda *a, **k: warned.append(a[1]))
+    monkeypatch.setattr(window.filedialog, "asksaveasfilename", lambda **k: original)
+    pick(app, "Make a PDF from pictures...")
+    assert "original" in warned[0] and open(original, "rb").read() == before
+    monkeypatch.setattr(window.filedialog, "asksaveasfilename", lambda **k: str(tmp_path / "new.pdf"))
+    pick(app, "Make a PDF from pictures...")
+    assert app.editor.path == str(tmp_path / "new.pdf") and app.editor.doc.page_count == 2
+
+
+def test_smaller_copy_from_the_menu(app, tmp_path, monkeypatch):
+    pix = pymupdf.Pixmap(pymupdf.Pixmap(pymupdf.csRGB, 60, 40, bytes(range(240)) * 30, False), 1800, 1200, None)
+    pix.save(tmp_path / "big.png")
+    app.editor.add_picture(0, tmp_path / "big.png", pymupdf.Rect(100, 300, 400, 500))
+    monkeypatch.setattr(app, "_form", lambda title, rows, yes, note="": [r[1] for r in rows])
+    monkeypatch.setattr(window.filedialog, "asksaveasfilename", lambda **k: str(tmp_path / "s.pdf"))
+    pick(app, "Save smaller copy...")
+    assert (tmp_path / "s.pdf").exists() and "became" in app.status.get()

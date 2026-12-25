@@ -4,6 +4,7 @@
 import contextlib
 import ctypes
 import os
+import re
 import sys
 import tkinter as tk
 from tkinter import filedialog, messagebox, simpledialog, ttk
@@ -11,7 +12,8 @@ from tkinter import filedialog, messagebox, simpledialog, ttk
 import pymupdf
 
 import totals
-from editor import DRAWINGS, Editor, Field, Mark, NeedsPassword, Paragraph, PdfError, Picture
+from editor import (DRAWINGS, Editor, Field, Mark, NeedsPassword, Paragraph, PdfError, Picture,
+                    pictures_to_pdf)
 
 MARGIN = 12
 HINTS = {
@@ -28,7 +30,10 @@ HINTS = {
 DRAGGED = ("highlight", "picture", "black", "draw")
 COLOURS = {"Red": (0.85, 0.1, 0.1), "Blue": (0.1, 0.3, 0.85), "Green": (0.1, 0.55, 0.2), "Black": (0, 0, 0),
            "Grey": (0.5, 0.5, 0.5)}
+PICTURES = [("Pictures", "*.png *.jpg *.jpeg *.bmp *.gif *.tif *.tiff"), ("All files", "*.*")]
 NUMBERS = {"1": "{n}", "Page 1": "Page {n}", "Page 1 of 9": "Page {n} of {all}"}
+SMALLER = {"Good (150 dots per inch)": 150, "Smallest (96 dots per inch)": 96}
+DETAIL = {"Screen (96 dots per inch)": 96, "Good (150 dots per inch)": 150, "Print (300 dots per inch)": 300}
 GRIP = 7  # half the size of the square that resizes a picture
 
 
@@ -104,6 +109,18 @@ class App:
         self.percent = ttk.Label(bar, width=6, anchor="center")
         self.percent.pack(side="left")
         button("in", "+", lambda: self.set_zoom(self.zoom * 1.2), 3)
+        gap()
+        self.menu = menu = tk.Menu(root, tearoff=False, postcommand=self._update_menu)
+        for item in [("Set password...", self.set_password), ("Remove password...", self.remove_password),
+                     None, ("Save smaller copy...", self.save_smaller),
+                     ("Save pages as pictures...", self.save_pictures), None,
+                     ("Make a PDF from pictures...", self.from_pictures)]:
+            if item:
+                menu.add_command(label=item[0], command=item[1])
+            else:
+                menu.add_separator()
+        self.convert = ttk.Menubutton(bar, text="Convert and protect", menu=menu)
+        self.convert.pack(side="left", padx=2)
 
         ttk.Label(root, textvariable=self.status, padding=(8, 4), relief="sunken").pack(side="bottom", fill="x")
         self._build_pages(root)
@@ -344,8 +361,117 @@ class App:
             lambda: ([self.page], self.editor.number_pages(NUMBERS[style], place.lower(), int(first))),
             "Added to every page. Press Undo to go back. If you reorder pages later, the numbers do not follow.")
 
-    def _form(self, title, rows, yes):
-        """Ask for a few values. rows are (label, value, choices or None). Returns the values, or None."""
+    # ----- convert and protect -----
+
+    def _update_menu(self):
+        has = self.editor is not None
+        for label, usable in [("Set password...", has), ("Remove password...", has and self.editor.copy_protected),
+                              ("Save smaller copy...", has), ("Save pages as pictures...", has)]:
+            self.menu.entryconfigure(label, state="normal" if usable else "disabled")
+
+    @contextlib.contextmanager
+    def _busy(self, text):
+        self.status.set(text)
+        self.root["cursor"] = "watch"
+        self.root.update_idletasks()
+        try:
+            yield
+        finally:
+            self.root["cursor"] = ""
+
+    def _try(self, action):
+        """Run action. Returns False, after telling the user why, if it was refused."""
+        try:
+            action()
+        except PdfError as e:
+            self._hint()
+            messagebox.showwarning("PDF Editor", str(e), parent=self.root)
+            return False
+        return True
+
+    def set_password(self):
+        if not self.editor or not self.finish():
+            return
+        answer = self._form("Set password", [("New password", "", "secret"), ("Type it again", "", "secret")], "Set password",
+                            "Keep it safe. A forgotten password cannot be recovered.")
+        if not answer:
+            return
+        if not answer[0] or answer[0] != answer[1]:
+            messagebox.showwarning("PDF Editor", "The two passwords are not the same, so nothing was changed." if any(answer)
+                                   else "Type a password first.", parent=self.root)
+            return
+        self._protect(answer[0], "Done. The copies you save from now on will ask for this password. Press Save copy.")
+
+    def remove_password(self):
+        if self.editor and self.finish() and self.editor.copy_protected:
+            self._protect("", "Done. The copies you save from now on will open without a password. Press Save copy.")
+
+    def _protect(self, new, status):
+        done = []
+
+        def change():
+            done.append(self._with_password(self.editor.path, lambda owner: self.editor.set_password(new, owner) or True))
+        if self._try(change) and done[0]:
+            self._refresh()
+            self.status.set(status)
+
+    def save_smaller(self):
+        if not self.editor or not self.finish():
+            return
+        answer = self._form("Save smaller copy", [("Picture quality", list(SMALLER)[0], list(SMALLER))], "Next",
+                            "Pictures and scanned pages lose detail. Other text stays sharp.")
+        path = answer and self._ask_where("-small")
+        if not path:
+            return
+        sizes = []
+        with self._busy("Making a smaller copy..."):
+            done = self._try(lambda: sizes.extend(self.editor.save_smaller(path, SMALLER[answer[0]])))
+        if done:
+            def shown(size):
+                return f"{size / 1e6:.1f} MB" if size >= 1e6 else f"{max(1, round(size / 1e3))} KB"
+            self.status.set(f"{shown(sizes[0])} became {shown(sizes[1])}. Saved as {path}")
+
+    def save_pictures(self):
+        if not self.editor or not self.finish():
+            return
+        chosen, count = self._chosen(), self.editor.doc.page_count
+        some = f"Chosen page{'s' * (len(chosen) > 1)} ({len(chosen)})"
+        pages = ["All pages", some] if len(chosen) == 1 else [some, "All pages"]
+        answer = self._form("Save pages as pictures", [
+            ("Pages", pages[0], pages), ("Kind", "PNG", ["PNG", "JPG"]), ("Detail", list(DETAIL)[1], list(DETAIL))], "Next")
+        folder = answer and filedialog.askdirectory(parent=self.root, title="Where to put the folder of pictures",
+                                                    initialdir=os.path.dirname(os.path.abspath(self.editor.path)))
+        if not folder:
+            return
+        numbers = chosen if answer[0] == some else list(range(count))
+        made = []
+        with self._busy("Saving pictures..."):
+            done = self._try(lambda: made.append(
+                self.editor.save_pictures(numbers, folder, answer[1].lower(), DETAIL[answer[2]])))
+        if done:
+            self.status.set(f"Saved {len(numbers)} picture{'s' * (len(numbers) > 1)} in {os.path.normpath(made[0])}")
+
+    def from_pictures(self):
+        if not self.finish() or not self._ask_to_save():
+            return
+        paths = filedialog.askopenfilenames(parent=self.root, title="Choose the pictures, one page for each", filetypes=PICTURES)
+        if not paths:
+            return
+        paths = sorted(paths, key=lambda p: [int(t) if t.isdigit() else t.lower() for t in re.split(r"(\d+)", p)])
+        folder, name = os.path.split(paths[0])
+        path = filedialog.asksaveasfilename(
+            parent=self.root, title="Save the new PDF as", initialdir=folder, initialfile=os.path.splitext(name)[0] + ".pdf",
+            defaultextension=".pdf", filetypes=[("PDF files", "*.pdf")])
+        if not path:
+            return
+        with self._busy("Making the PDF..."):
+            done = self._try(lambda: pictures_to_pdf(paths, path, self.editor.sources if self.editor else ()))
+        if done:
+            self._load(path)
+            self.status.set(f"Saved as {path}. Drag pages on the left to change their order.")
+
+    def _form(self, title, rows, yes, note=""):
+        """Ask for a few values. rows are (label, value, choices, None or "secret"). Returns the values, or None."""
         window = tk.Toplevel(self.root)
         window.title(title)
         window.transient(self.root)
@@ -355,8 +481,12 @@ class App:
         boxes, answer = [], []
         for i, (label, value, choices) in enumerate(rows):
             ttk.Label(frame, text=label).grid(row=i, column=0, sticky="w", padx=(0, 12), pady=4)
-            box = ttk.Combobox(frame, values=choices, state="readonly") if choices else ttk.Entry(frame, width=23)
-            box.set(value) if choices else box.insert(0, value)
+            if isinstance(choices, list):
+                box = ttk.Combobox(frame, values=choices, state="readonly", width=max(20, *map(len, choices)))
+                box.set(value)
+            else:
+                box = ttk.Entry(frame, width=23, show="\u2022" if choices else "")
+                box.insert(0, value)
             box.grid(row=i, column=1, sticky="ew", pady=4)
             boxes.append(box)
 
@@ -364,8 +494,10 @@ class App:
             answer.extend(b.get() for b in boxes)
             window.destroy()
 
+        if note:
+            ttk.Label(frame, text=note).grid(row=len(rows), column=0, columnspan=2, sticky="w", pady=(8, 0))
         row = ttk.Frame(frame)
-        row.grid(row=len(rows), column=0, columnspan=2, sticky="e", pady=(12, 0))
+        row.grid(row=len(rows) + 1, column=0, columnspan=2, sticky="e", pady=(12, 0))
         ttk.Button(row, text=yes, command=done).pack(side="left", padx=4)
         ttk.Button(row, text="Cancel", command=window.destroy).pack(side="left")
         window.bind("<Return>", done)
@@ -578,8 +710,7 @@ class App:
         self._highlight(near[-1] if near else None)
 
     def _ask_picture(self):
-        return filedialog.askopenfilename(parent=self.root, title="Choose a picture", filetypes=[
-            ("Pictures", "*.png *.jpg *.jpeg *.bmp *.gif *.tif *.tiff"), ("All files", "*.*")])
+        return filedialog.askopenfilename(parent=self.root, title="Choose a picture", filetypes=PICTURES)
 
     def _replace_picture(self, event=None):
         if self.mode.get() == "move" and isinstance(self.hot, Picture):
@@ -796,8 +927,10 @@ class App:
         if not self.finish() or not self._ask_to_save():
             return
         path = path or filedialog.askopenfilename(parent=self.root, filetypes=[("PDF files", "*.pdf")])
-        if not path:
-            return
+        if path:
+            self._load(path)
+
+    def _load(self, path):
         try:
             editor = self._with_password(path, lambda password: Editor(path, password))
         except PdfError as e:
@@ -946,11 +1079,18 @@ def selftest(folder):
         page = Editor(copy).doc[0]
         assert "Page 1" in page.get_text() and page.first_annot and any(abs(i["bbox"][3] - 500) < 1 for i in page.get_image_info())
         lines.append("extras ok")
+        drawn.set_password("test two")
+        drawn.save(copy)
+        assert pymupdf.open(copy).needs_pass and Editor(copy, "test two").doc.page_count == 1
+        made = drawn.save_pictures([0], folder, "jpg", 96)
+        pictures_to_pdf([os.path.join(made, os.listdir(made)[0])], os.path.join(folder, "back.pdf"))
+        assert Editor(source).save_smaller(os.path.join(folder, "small.pdf"), 96)[1] > 0
+        lines.append("convert ok")
     except Exception as e:
         lines.append(f"FAILED {type(e).__name__}: {e}")
     with open(os.path.join(folder, "selftest.txt"), "w") as f:
         f.write("\n".join(lines))
-    return 0 if lines[-1] == "extras ok" else 1
+    return 0 if lines[-1] == "convert ok" else 1
 
 
 def main():
