@@ -19,6 +19,8 @@ A small, free Windows app for editing PDF files: change text, organise pages, ad
 - **Watermark and page numbers:** add them to every page at once.
 - **Black out:** drag a box over private details. The text and picture parts under it are removed from the copy, not just covered.
 - **Passwords:** open protected files, and set, change or remove the password on the copy you save.
+- **Word and Excel:** save a PDF as a Word file you can edit, or its tables as an Excel file with real numbers.
+- **Searchable scans:** add invisible words to scanned pages, so you can search and copy them.
 - **Smaller files:** save a copy with lighter pictures.
 - **Pictures and PDFs:** save pages as PNG or JPG pictures, or turn pictures into a PDF.
 - **Totals:** when a number changes, it offers to update the sums that depend on it. Nothing changes without your yes.
@@ -36,6 +38,10 @@ A small, free Windows app for editing PDF files: change text, organise pages, ad
 |---|---|
 | ![A list of small page pictures with two pages chosen](screenshots/pages.png) | ![Typing a new password twice](screenshots/protect.png) |
 
+The same order as a PDF, saved as Word, and its table saved as Excel:
+
+![A bakery order as a PDF, as a Word page and as rows in Excel](screenshots/office.png)
+
 Only change documents you have the right to change.
 
 ## Limits
@@ -47,6 +53,8 @@ Only change documents you have the right to change.
 - A watermark or page numbers can be undone until you close the file, not after. Page numbers do not follow later reordering.
 - Some pictures cannot be moved, such as full-page scans.
 - A forgotten password cannot be recovered. Removing a file's protection needs its password.
+- Simple letters, invoices and tables convert well to Word and Excel. Pages with columns, code or decorative layouts need tidying up, and drawn shapes, charts and slanted or sideways text are left out. Check the numbers before you rely on them.
+- Words read from scans can contain mistakes.
 - In a smaller copy, pictures and scanned pages lose some detail. Print (CMYK) photos and pure black and white scans are left as they are.
 - Totals are checked one page at a time.
 - Editing a digitally signed PDF makes the signature invalid in the copy.

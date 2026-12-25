@@ -127,6 +127,21 @@ def _open_font(**source):
         return pymupdf.Font(**source)
 
 
+def _font_for(text):
+    """A font that has every letter of text, or None."""
+    for name in ("helv", "segoeui.ttf", "arial.ttf", "seguisym.ttf", "Nirmala.ttc", "msyh.ttc", "msgothic.ttc", "malgun.ttf"):
+        path = os.path.join(os.environ.get("WINDIR", r"C:\Windows"), "Fonts", name)
+        with contextlib.suppress(Exception):
+            font = _shared_font(name if name == "helv" else path)
+            if all(c.isspace() or font.has_glyph(ord(c)) for c in text):
+                return font
+
+
+@functools.lru_cache(maxsize=None)
+def _shared_font(name):
+    return pymupdf.Font(name) if name == "helv" else pymupdf.Font(fontfile=name)
+
+
 def _pick_font(page, unit, text):
     """Return (font, note): the PDF's own font if it has every letter, else the closest."""
     for ch in text:
@@ -806,10 +821,40 @@ class Editor:
 
     def read_scan(self, number):
         """Find words in the page's pictures. Returns how many phrases became clickable."""
-        page = self.doc[number]
+        self.ocr[number] = self._read(self.doc[number])
+        return len(self.ocr[number])
+
+    def make_searchable(self, progress=lambda number: None):
+        """Put invisible words over every picture of text. Returns (pages changed, words that could not be written)."""
+        pages = missed = 0
+        with self._change() as doc:
+            for page in doc:
+                progress(page.number)
+                found = self._read(page)
+                writer = pymupdf.TextWriter(page.rect)
+                for unit in found:
+                    font = _font_for(unit.text)
+                    if not font:
+                        missed += 1
+                        continue
+                    seen = unit.rect + (1.5, 1.5, -1.5, -1.5)
+                    # As wide as in the picture, so that a search marks the right place.
+                    size = seen.width / font.text_length(unit.text, 1) if len(unit.text) > 2 else unit.size
+                    writer.append(unit.origin, unit.text, font=font, fontsize=size)
+                self.ocr.pop(page.number, None)
+                if writer.text_rect:
+                    writer.write_text(page, render_mode=3)
+                    pages += 1
+            if not pages:
+                raise PdfError("No pictures with readable text were found that are not searchable already.")
+        return pages, missed
+
+    @staticmethod
+    def _read(page):
+        """Units for the words in the page's pictures that are not in the file as text."""
         pictures = [pymupdf.Rect(i["bbox"]) for i in page.get_image_info()]
         if not pictures:
-            return 0
+            return []
         zoom = min(200 / 72, 2500 / max(page.rect.width, page.rect.height))
         try:
             phrases = scan.read(page.get_pixmap(matrix=pymupdf.Matrix(zoom, zoom), alpha=False), zoom)
@@ -830,8 +875,7 @@ class Editor:
             size = rect.height / max(high - low, 0.3)
             found.append(Unit(rect + (-1.5, -1.5, 1.5, 1.5), text, pymupdf.Point(rect.x0, rect.y1 + low * size), size,
                               centre=middle.y, scan=True, ocr=True))
-        self.ocr[number] = found
-        return len(found)
+        return found
 
     # ----- comments and highlights -----
 

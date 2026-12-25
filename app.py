@@ -11,6 +11,8 @@ from tkinter import filedialog, messagebox, simpledialog, ttk
 
 import pymupdf
 
+import convert
+
 import totals
 from editor import (DRAWINGS, Editor, Field, Mark, NeedsPassword, Paragraph, PdfError, Picture,
                     pictures_to_pdf)
@@ -112,6 +114,9 @@ class App:
         gap()
         self.menu = menu = tk.Menu(root, tearoff=False, postcommand=self._update_menu)
         for item in [("Set password...", self.set_password), ("Remove password...", self.remove_password),
+                     None, ("Save as Word...", lambda: self.save_office("Word", ".docx")),
+                     ("Save as Excel...", lambda: self.save_office("Excel", ".xlsx")),
+                     ("Make scans searchable", self.make_searchable),
                      None, ("Save smaller copy...", self.save_smaller),
                      ("Save pages as pictures...", self.save_pictures), None,
                      ("Make a PDF from pictures...", self.from_pictures)]:
@@ -366,6 +371,7 @@ class App:
     def _update_menu(self):
         has = self.editor is not None
         for label, usable in [("Set password...", has), ("Remove password...", has and self.editor.copy_protected),
+                              ("Save as Word...", has), ("Save as Excel...", has), ("Make scans searchable", has),
                               ("Save smaller copy...", has), ("Save pages as pictures...", has)]:
             self.menu.entryconfigure(label, state="normal" if usable else "disabled")
 
@@ -431,6 +437,40 @@ class App:
                 return f"{size / 1e6:.1f} MB" if size >= 1e6 else f"{max(1, round(size / 1e3))} KB"
             self.status.set(f"{shown(sizes[0])} became {shown(sizes[1])}. Saved as {path}")
 
+    def save_office(self, kind, ending, path=None):
+        if not self.editor or not self.finish():
+            return
+        folder, name = os.path.split(os.path.abspath(self.editor.path))
+        path = path or self._right_ending(filedialog.asksaveasfilename(
+            parent=self.root, title=f"Save as {kind}", initialdir=folder, initialfile=os.path.splitext(name)[0] + ending,
+            defaultextension=ending, filetypes=[(f"{kind} files", f"*{ending}")]), ending)
+        if not path:
+            return
+        made, write = [], convert.to_word if kind == "Word" else convert.to_excel
+        with self._busy(f"Making the {kind} file..."):
+            done = self._try(lambda: made.append(write(self.editor, path, self._reading)))
+        if done:
+            count, note = made[0] if kind == "Excel" else (0, made[0])
+            self.status.set((f"Found {count} table{'s' * (count > 1)}. " if count else "") + f"Saved as {path}")
+            if note:
+                messagebox.showinfo("PDF Editor", note, parent=self.root)
+
+    def _reading(self, number):
+        self.status.set(f"Reading page {number + 1} of {self.editor.doc.page_count}...")
+        self.root.update_idletasks()
+
+    def make_searchable(self):
+        if not self.editor or not self.finish():
+            return
+        result = []
+        with self._busy("Reading the pages..."):
+            done = self._try(lambda: result.append(self.editor.make_searchable(self._reading)))
+        if done:
+            pages, missed = result[0]
+            self._refresh()
+            self.status.set(f"Done. You can now search and copy the words on {pages} page{'s' * (pages > 1)}. Press Save copy."
+                            + (f" {missed} pieces of text could not be added." if missed else ""))
+
     def save_pictures(self):
         if not self.editor or not self.finish():
             return
@@ -459,9 +499,9 @@ class App:
             return
         paths = sorted(paths, key=lambda p: [int(t) if t.isdigit() else t.lower() for t in re.split(r"(\d+)", p)])
         folder, name = os.path.split(paths[0])
-        path = filedialog.asksaveasfilename(
+        path = self._right_ending(filedialog.asksaveasfilename(
             parent=self.root, title="Save the new PDF as", initialdir=folder, initialfile=os.path.splitext(name)[0] + ".pdf",
-            defaultextension=".pdf", filetypes=[("PDF files", "*.pdf")])
+            defaultextension=".pdf", filetypes=[("PDF files", "*.pdf")]))
         if not path:
             return
         with self._busy("Making the PDF..."):
@@ -533,11 +573,20 @@ class App:
                 if not password:
                     return None
 
-    def _ask_where(self, ending):
+    def _right_ending(self, path, *endings):
+        """The path, or None after a warning: a PDF named .docx would not open in anything."""
+        endings = endings or (".pdf",)
+        if path and not path.lower().endswith(endings):
+            messagebox.showwarning("PDF Editor", f"Nothing was saved. The name must end in {' or '.join(endings)}, "
+                                   "or the file will not open.", parent=self.root)
+            return None
+        return path
+
+    def _ask_where(self, ending, *endings):
         folder, name = os.path.split(os.path.abspath(self.editor.path))
-        return filedialog.asksaveasfilename(
+        return self._right_ending(filedialog.asksaveasfilename(
             parent=self.root, initialdir=folder, initialfile=os.path.splitext(name)[0] + ending + ".pdf",
-            defaultextension=".pdf", filetypes=[("PDF files", "*.pdf")])
+            defaultextension=".pdf", filetypes=[("PDF files", "*.pdf")]), *endings)
 
     def _refresh(self):
         """Redraw the page and find what can be clicked."""
@@ -956,9 +1005,13 @@ class App:
         """Returns True if a copy was saved."""
         if not self.editor or not self.finish():
             return False
-        path = self._ask_where("-edited")
+        path = self._ask_where("-edited", ".pdf", ".docx", ".xlsx")
         if not path:
             return False
+        for kind, ending in (("Word", ".docx"), ("Excel", ".xlsx")):
+            if path.lower().endswith(ending):
+                self.save_office(kind, ending, path)
+                return False  # the changes are not in a PDF yet
         try:
             self.editor.save(path)
         except PdfError as e:
@@ -1086,11 +1139,16 @@ def selftest(folder):
         pictures_to_pdf([os.path.join(made, os.listdir(made)[0])], os.path.join(folder, "back.pdf"))
         assert Editor(source).save_smaller(os.path.join(folder, "small.pdf"), 96)[1] > 0
         lines.append("convert ok")
+        reader = Editor(source)
+        assert reader.make_searchable() == (1, 0) and reader.doc[0].search_for("Smith")
+        convert.to_word(reader, os.path.join(folder, "bill.docx"))
+        assert convert.to_excel(reader, os.path.join(folder, "bill.xlsx"))[0] == 1
+        lines.append("office ok")
     except Exception as e:
         lines.append(f"FAILED {type(e).__name__}: {e}")
     with open(os.path.join(folder, "selftest.txt"), "w") as f:
         f.write("\n".join(lines))
-    return 0 if lines[-1] == "convert ok" else 1
+    return 0 if lines[-1] == "office ok" else 1
 
 
 def main():

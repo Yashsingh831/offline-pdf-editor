@@ -496,3 +496,33 @@ def test_smaller_copy_from_the_menu(app, tmp_path, monkeypatch):
     monkeypatch.setattr(window.filedialog, "asksaveasfilename", lambda **k: str(tmp_path / "s.pdf"))
     pick(app, "Save smaller copy...")
     assert (tmp_path / "s.pdf").exists() and "became" in app.status.get()
+
+
+def test_word_excel_and_searchable_from_the_menu(app, tmp_path, monkeypatch):
+    warned = []
+    monkeypatch.setattr(window.messagebox, "showwarning", lambda *a, **k: warned.append(a[1]))
+    asked = []
+    monkeypatch.setattr(window.filedialog, "asksaveasfilename",
+                        lambda **k: asked.append(k["initialfile"]) or str(tmp_path / k["initialfile"]))
+    pick(app, "Save as Word...")
+    pick(app, "Save as Excel...")
+    assert asked == ["in.docx", "in.xlsx"] and all((tmp_path / name).exists() for name in asked)
+    assert "Found 1 table. Saved as" in app.status.get()
+    pick(app, "Make scans searchable")
+    assert "No pictures" in warned[0] and not app.editor.dirty
+
+
+def test_the_ending_decides_what_is_saved(app, tmp_path, monkeypatch):
+    warned, name = [], ["a.docx"]
+    monkeypatch.setattr(window.messagebox, "showwarning", lambda *a, **k: warned.append(a[1]))
+    monkeypatch.setattr(window.filedialog, "asksaveasfilename", lambda **k: str(tmp_path / name[0]))
+    for name[0] in ("a.docx", "a.XLSX"):
+        assert not app.save() and (tmp_path / name[0]).read_bytes()[:2] == b"PK"  # a real Word or Excel file
+    assert not warned
+    name[0] = "a.doc"
+    assert not app.save()
+    name[0] = "b.pdf"
+    pick(app, "Save as Word...")
+    assert len(warned) == 2 and "end in .docx" in warned[1]
+    assert not (tmp_path / "a.doc").exists() and not (tmp_path / "b.pdf").exists()
+    assert app.save() and (tmp_path / "b.pdf").read_bytes()[:4] == b"%PDF"
