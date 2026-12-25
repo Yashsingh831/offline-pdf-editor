@@ -17,7 +17,10 @@ def root():
 
 
 @pytest.fixture
-def app(root, tmp_path):
+def app(root, tmp_path, monkeypatch):
+    def unexpected(title, text, **options):
+        raise AssertionError(text)  # a real message would wait for a click
+    monkeypatch.setattr(window.messagebox, "showwarning", unexpected)
     doc = pymupdf.open()
     page = doc.new_page()
     for x, y, text in [(72, 100, "John Smith"), (72, 200, "Work"), (400, 200, "1,250.00"),
@@ -272,3 +275,67 @@ def test_buttons_use_the_open_page_when_none_is_chosen(many):
     many.root.update()
     many.delete_pages()
     assert names(many) == ["P1", "P2", "P3", "P4"]
+
+
+def pull(app, start, end):
+    """Points are in page units."""
+    (x0, y0, x1, y1) = (int(v) for v in app._to_canvas((*start, *end)))
+    app.canvas.event_generate("<Button-1>", x=x0, y=y0)
+    app.canvas.event_generate("<B1-Motion>", x=(x0 + x1) // 2, y=(y0 + y1) // 2, state=0x100)
+    app.canvas.event_generate("<B1-Motion>", x=x1, y=y1, state=0x100)
+    app.canvas.event_generate("<ButtonRelease-1>", x=x1, y=y1, state=0x100)
+    app.root.update()
+
+
+def use(app, mode):
+    app.buttons[mode].invoke()
+    app.root.update()
+
+
+def test_drag_to_highlight_and_click_to_remove(app):
+    use(app, "highlight")
+    pull(app, (74, 97), (120, 97))
+    assert len(app.targets) == 1 and not app.canvas.find_withtag("pull")
+    pull(app, (90, 97), (90, 97))
+    assert app.targets == []
+
+
+def test_comment_add_change_delete(app):
+    use(app, "comment")
+    pull(app, (300, 300), (300, 300))
+    app.box.insert("1.0", "Please check")
+    app.box.focus_force()
+    app.box.event_generate("<Control-Return>")
+    app.root.update()
+    assert [t.text for t in app.targets] == ["Please check"]
+    for text, left in (("Checked", ["Checked"]), ("", [])):
+        pull(app, (305, 305), (305, 305))
+        app.box.delete("1.0", "end")
+        app.box.insert("1.0", text)
+        assert app.finish()
+        app.root.update()
+        assert [t.text for t in app.targets] == left
+
+
+def test_picture_by_pull(app, tmp_path, monkeypatch):
+    pymupdf.Pixmap(pymupdf.csRGB, pymupdf.IRect(0, 0, 40, 20), False).save(tmp_path / "p.png")
+    monkeypatch.setattr(window.filedialog, "askopenfilename", lambda **k: str(tmp_path / "p.png"))
+    use(app, "picture")
+    pull(app, (400, 400), (300, 350))  # dragged backwards
+    box, = app.editor.doc[0].get_image_info()
+    assert box["bbox"][0] >= 298 and box["bbox"][2] <= 402
+    monkeypatch.setattr(window.filedialog, "askopenfilename", lambda **k: "")
+    pull(app, (100, 400), (200, 450))
+    assert len(app.editor.doc[0].get_image_info()) == 1
+
+
+def test_black_out_by_pull(app, monkeypatch):
+    warned = []
+    monkeypatch.setattr(window.messagebox, "showwarning", lambda *a, **k: warned.append(a[1]))
+    use(app, "black")
+    pull(app, (100, 95), (101, 96))  # a slip of the hand does nothing
+    assert not app.editor.dirty
+    pull(app, (60, 88), (200, 106))
+    assert "John" not in page_text(app) and "Work" in page_text(app) and warned == []
+    pull(app, (390, 188), (500, 206))
+    assert page_text(app).count("1,250.00") == 1 and "page 1" in warned[0]

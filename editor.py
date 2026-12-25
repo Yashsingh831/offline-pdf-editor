@@ -68,6 +68,14 @@ class Field:
     choices: list
 
 
+@dataclass
+class Mark:
+    """A comment or a highlight."""
+    xref: int
+    rect: pymupdf.Rect
+    text: str
+
+
 # ---------- fonts ----------
 
 def _key(name):
@@ -225,6 +233,87 @@ def _unit(run, block):
         {ch["c"]: (ch["bbox"][2] - ch["bbox"][0]) / size for ch, _ in run if not ch["c"].isspace()},
         scan=span["alpha"] == 0,
     )
+
+
+def _letter_boxes(page):
+    """For each line of text: [(letter, the box its ink fills, a thin strip through its middle)]."""
+    for block in page.get_text("rawdict", flags=TEXT_FLAGS)["blocks"]:
+        for line in block.get("lines", []):
+            letters = []
+            for span in line["spans"]:
+                size = span["size"]
+                for ch in span["chars"]:
+                    box, y = pymupdf.Rect(ch["bbox"]), ch["origin"][1]
+                    if line["dir"][0] > 0.999:
+                        box.y0, box.y1 = y - 0.75 * size, y + 0.22 * size
+                    # Removal takes every letter it touches, so the strips keep clear of the neighbours.
+                    dx, dy = box.width * 0.4, box.height * 0.46
+                    if not box.is_empty:
+                        letters.append((ch["c"], box, box + (dx, dy, -dx, -dy)))
+            yield letters
+
+
+def _around_boxes(boxes):
+    whole = pymupdf.Rect(boxes[0])
+    for box in boxes:
+        whole |= box
+    return whole
+
+
+def _drawings_outside(page, box):
+    return Counter(tuple(round(v) for v in d["rect"]) for d in page.get_drawings()
+                   if not (d["rect"] + (-0.1, -0.1, 0.1, 0.1)).intersects(box))
+
+
+def _inside(rect, box):
+    """Also right for lines, whose box has no height or no width."""
+    return box.x0 <= rect.x0 and box.y0 <= rect.y0 and rect.x1 <= box.x1 and rect.y1 <= box.y1
+
+
+def _shows_under(drawing, box):
+    """Does a drawing still say something under box? Table lines and backgrounds that run past it do not."""
+    for item in drawing["items"]:
+        if item[0] == "re" and _inside(item[1], box):
+            return True  # such as one square of a QR code
+        if item[0] == "l":
+            level = abs(item[1].x - item[2].x) < 0.1 or abs(item[1].y - item[2].y) < 0.1
+            around = pymupdf.Rect(item[1], item[2]).normalize()
+            if _inside(around, box) or (not level and around.intersects(box)):
+                return True
+        if item[0] == "c" and _around_boxes([pymupdf.Rect(p, p) + (-0.1, -0.1, 0.1, 0.1) for p in item[1:]]).intersects(box):
+            return True
+        if item[0] == "qu" and item[1].rect.intersects(box):
+            return True
+    return False
+
+
+def _words(text):
+    """The words worth looking for elsewhere."""
+    return {w for w in (part.strip(".,:;!?()[]{}'\"").casefold() for part in re.split(r"[\s<>]+", text)) if len(w) >= 4}
+
+
+STRING = rb"(?:\((?:\\.|[^\\()]|\((?:\\.|[^\\()])*\))*\)|<(?!<)[0-9A-Fa-f\s]*>)"
+SPOKEN = re.compile(rb"/(?:ActualText|Alt|E)\s*" + STRING, re.S)
+SPOKEN_TAG = re.compile(rb"/(?:ActualText|Alt|E|T)\s*" + STRING, re.S)
+
+
+def _drop_spoken_text(doc, page):
+    """Remove the page's hidden copies of its words, kept for screen readers and copying."""
+    for xref in page.get_contents() + [x[0] for x in page.get_xobjects()]:
+        data = doc.xref_stream(xref) or b""
+        if SPOKEN.search(data):
+            doc.update_stream(xref, SPOKEN.sub(b"", data))
+    for xref in range(1, doc.xref_length()):
+        if doc.xref_is_stream(xref):
+            continue
+        text = doc.xref_object(xref, compressed=True).encode("utf-8", "surrogateescape")
+        tag = doc.xref_get_key(xref, "S")[0] == "name" and doc.xref_get_key(xref, "P")[0] == "xref"
+        if tag and doc.xref_get_key(xref, "Pg")[1] not in ("null", f"{page.xref} 0 R"):
+            continue  # belongs to another page
+        if tag or b"/ActualText" in text:
+            shorter = (SPOKEN_TAG if tag else SPOKEN).sub(b"", text)
+            if shorter != text:
+                doc.update_object(xref, shorter.decode("utf-8", "surrogateescape"))
 
 
 def _around(units):
@@ -622,6 +711,190 @@ class Editor:
         self.ocr[number] = found
         return len(found)
 
+    # ----- comments and highlights -----
+
+    def marks(self, number, kind):
+        """kind is pymupdf.PDF_ANNOT_TEXT for comments or PDF_ANNOT_HIGHLIGHT."""
+        return [Mark(a.xref, pymupdf.Rect(a.rect), a.info["content"]) for a in self.doc[number].annots(types=[kind])]
+
+    def add_comment(self, number, point, text):
+        if text.strip():
+            with self._change(number) as page:
+                page.add_text_annot(point, text.strip())
+
+    def set_comment(self, number, xref, text):
+        """Change a comment; no text deletes it."""
+        with self._change(number) as page:
+            note = page.load_annot(xref)
+            if text.strip():
+                note.set_info(content=text.strip())
+                note.update()
+            else:
+                page.delete_annot(note)
+
+    def selection(self, number, start, stop):
+        """The boxes of the words between two points, one for each line, whichever way it was dragged."""
+        words = self.doc[number].get_text("words")
+        area = pymupdf.Rect(start, stop).normalize() + (-0.5, -0.5, 0.5, 0.5)
+        if not any(area.intersects(w[:4]) for w in words):
+            return []
+
+        def nearest(p):
+            return min(range(len(words)), key=lambda i: (
+                max(words[i][1] - p.y, p.y - words[i][3], 0), max(words[i][0] - p.x, p.x - words[i][2], 0)))
+        first, last = sorted((nearest(start), nearest(stop)))
+        a, b = words[first], words[last]
+        if min(a[3], b[3]) - max(a[1], b[1]) > 0.5 * min(a[3] - a[1], b[3] - b[1]):  # along one row, also of a table
+            middle = pymupdf.Rect(area.x0, (a[1] + a[3]) / 2 - 1, area.x1, (a[1] + a[3]) / 2 + 1)
+            chosen = [w for w in words if middle.intersects(w[:4])]
+        else:
+            chosen = words[first:last + 1]
+        lines = {}
+        for w in chosen:
+            lines.setdefault(w[5:7], []).append(pymupdf.Rect(w[:4]))
+        return [_around_boxes(boxes) for boxes in lines.values()]
+
+    def highlight(self, number, start, stop):
+        boxes = self.selection(number, start, stop)
+        if not boxes:
+            box = pymupdf.Rect(start, stop).normalize()
+            pictures = [pymupdf.Rect(i["bbox"]) for i in self.doc[number].get_image_info()]
+            if box.is_empty or not any(box.intersects(p) for p in pictures):
+                raise PdfError("There is no text there to highlight.")
+            boxes = [box]  # on a scan, colour the area itself
+        with self._change(number) as page:
+            page.add_highlight_annot(boxes)
+
+    def remove_highlight(self, number, xref):
+        with self._change(number) as page:
+            page.delete_annot(page.load_annot(xref))
+
+    # ----- pictures -----
+
+    def add_picture(self, number, path, box):
+        """Place an image file inside box, or 150 wide from box's corner if box has no size."""
+        try:
+            with open(path, "rb") as f:
+                data = f.read()
+            pix = pymupdf.Pixmap(data)
+            image = pymupdf.mupdf.fz_new_image_from_buffer(pymupdf.mupdf.fz_new_buffer_from_copied_data(data))
+            turned = {2: 90, 3: 180, 4: 270}.get(pymupdf.mupdf.fz_image_orientation(image), 0)  # how the camera was held
+        except OSError as e:
+            raise PdfError(f"Could not open the picture: {e.strerror or e}") from e
+        except Exception as e:
+            raise PdfError("That file is not a picture this app can read.") from e
+        if pix.colorspace is None or pix.colorspace.n != 3:
+            pix = pymupdf.Pixmap(pymupdf.csRGB, pix)
+        # Encoded again, because photos can carry the place where they were taken.
+        data = pix.tobytes("png") if pix.alpha or not data.startswith(b"\xff\xd8") else pix.tobytes("jpeg", jpg_quality=92)
+        wide, high = (pix.height, pix.width) if turned in (90, 270) else (pix.width, pix.height)
+        with self._change(number) as page:
+            if box.width < 8 or box.height < 8:
+                scale = min(150 / wide, (page.rect.width - 10) / wide, (page.rect.height - 10) / high)
+                w, h = wide * scale, high * scale
+                x = max(0, min(box.x0, page.rect.width - w))
+                y = max(0, min(box.y0, page.rect.height - h))
+                box = pymupdf.Rect(x, y, x + w, y + h)
+            page.insert_image(box, stream=data, rotate=turned)
+
+    # ----- blacking out -----
+
+    def black_out(self, number, box):
+        """Remove everything inside box from the file and paint it black. Returns a warning, or ""."""
+        warnings = []
+        with self._change(number) as page:
+            box = pymupdf.Rect(box).normalize() & page.rect
+            if box.is_empty or box.width < 2 or box.height < 2:
+                raise PdfError("Drag a box over what you want to black out.")
+            _drop_spoken_text(self.doc, page)
+            listed = _listed(self.doc, number)
+            covered, strips, paint, words = Counter(), [], [box], []
+            for line in _letter_boxes(page):
+                hit = [(c, r, strip) for c, r, strip in line if abs(r & box) >= 0.2 * abs(r)]
+                if hit:
+                    covered.update(c for c, _, _ in hit if not c.isspace())
+                    strips += [strip for _, _, strip in hit]
+                    paint.append(_around_boxes([r for _, r, _ in hit]) + (-0.5, -0.5, 0.5, 0.5))
+                    words.append("".join(c for c, _, _ in hit).strip())
+            words += [str(w.field_value) for w in page.widgets() if w.rect.intersects(box)]
+            before = _letters(page)
+            near = _drawings_outside(page, box)
+
+            if self.doc.xref_get_key(self.doc.pdf_catalog(), "AcroForm/XFA")[0] != "null":
+                self.doc.xref_set_key(self.doc.pdf_catalog(), "AcroForm/XFA", "null")  # a second copy of all answers
+            _delete_fields(self.doc, page, box)
+            note = page.first_annot
+            while note:
+                note = page.delete_annot(note) if pymupdf.Rect(note.rect).intersects(box) else note.next
+            for link in page.get_links():
+                if link["from"].intersects(box):
+                    page.delete_link(link)
+
+            if strips:
+                for strip in strips:
+                    page.add_redact_annot(strip, fill=False, cross_out=False)
+                page.apply_redactions(images=pymupdf.PDF_REDACT_IMAGE_NONE, graphics=pymupdf.PDF_REDACT_LINE_ART_NONE,
+                                      text=pymupdf.PDF_REDACT_TEXT_REMOVE)
+            for area in paint:
+                page.add_redact_annot(area, fill=False, cross_out=False)
+            # Text on a layer that is switched off cannot be seen above, so then take all text in the box.
+            text = pymupdf.PDF_REDACT_TEXT_REMOVE if self.doc.get_ocgs() else pymupdf.PDF_REDACT_TEXT_NONE
+            page.apply_redactions(images=pymupdf.PDF_REDACT_IMAGE_PIXELS, text=text,
+                                  graphics=pymupdf.PDF_REDACT_LINE_ART_REMOVE_IF_COVERED)
+
+            # Outlines count as larger than they look, so those inside the box need a little more room.
+            drawn = [d for d in page.get_drawings() if _inside(d["rect"], box)]
+            if drawn:
+                for d in drawn:
+                    more = 11 * (d["width"] or 0) + 1
+                    page.add_redact_annot(d["rect"] + (-more, -more, more, more), fill=False, cross_out=False)
+                page.apply_redactions(images=pymupdf.PDF_REDACT_IMAGE_NONE, text=pymupdf.PDF_REDACT_TEXT_NONE,
+                                      graphics=pymupdf.PDF_REDACT_LINE_ART_REMOVE_IF_COVERED)
+
+            if any(abs(r & box) >= 0.2 * abs(r) for line in _letter_boxes(page) for c, r, _ in line if not c.isspace()):
+                raise PdfError("The text there could not be removed safely, so nothing was changed.")
+            if before - covered - _letters(page):
+                warnings.append("A few letters right next to the box were removed as well.")
+            if near - _drawings_outside(page, box):
+                warnings.append("A small drawing right next to the box was removed as well.")
+            if any(_shows_under(d, box) for d in page.get_drawings()):
+                warnings.append("Part of a drawing lies under the box and is hidden but still in the file. To remove it, "
+                                "press Undo and make the box cover the whole drawing.")
+            for area in paint:
+                page.draw_rect(area, color=None, fill=(0, 0, 0))
+            for key in ("Thumb", "PieceInfo"):  # small previews and other programs' private copies
+                self.doc.xref_set_key(page.xref, key, "null")
+            self.doc.xref_set_key(self.doc.pdf_catalog(), "PieceInfo", "null")
+            _unlist(self.doc, range(self.doc.page_count), listed)
+            self.ocr[number] = [u for u in self.ocr.get(number, []) if not u.rect.intersects(box)]
+            warnings += self._still_mentioned(number, words)
+        return " ".join(warnings)
+
+    def _still_mentioned(self, number, words):
+        """Warn where the same words can still be read."""
+        words, found, places, pages = _words(" ".join(words)), set(), [], []
+
+        def seen(text):
+            same = words & _words(text)
+            found.update(same)
+            return bool(same)
+        for i, page in enumerate(self.doc if words else []):
+            if seen(" ".join([page.get_text()] + [str(w.field_value) for w in page.widgets()])):
+                pages.append(str(i + 1))
+        if pages:
+            places.append(f"on page {', '.join(pages[:8])}" + (" and more" if len(pages) > 8 else ""))
+        if seen(" ".join(mark[1] for mark in self.doc.get_toc())):
+            places.append("in the bookmarks")
+        if seen(" ".join(str(v) for v in (self.doc.metadata or {}).values()) + " " + self.doc.get_xml_metadata()):
+            places.append("in the document's title or properties")
+        notes = []
+        if places:
+            notes.append(f"Still readable {' and '.join(places)}: {', '.join(sorted(found)[:8])}. "
+                         "Black out those too if they are private.")
+        if self.doc.embfile_count():
+            notes.append("This PDF has files attached to it, which were not checked and may hold the same details.")
+        return notes
+
     # ----- pages -----
 
     def arrange(self, order):
@@ -698,9 +971,85 @@ def _straighten(page):
     for xref in [w.xref for w in page.widgets()]:
         kind, angle = doc.xref_get_key(xref, "MK/R")  # a field's own direction, counted the other way round
         doc.xref_set_key(xref, "MK/R", str(((int(angle) if kind == "int" else 0) - turn) % 360))
-    page.remove_rotation()
+    # remove_rotation() misplaces most kinds of notes and marks, so take them off the page and turn them here.
+    notes = [x for x, kind, _ in page.annot_xrefs() if kind not in (pymupdf.PDF_ANNOT_WIDGET, pymupdf.PDF_ANNOT_LINK)]
+    if notes:
+        rest = [x for x, _, _ in page.annot_xrefs() if x not in notes]
+        doc.xref_set_key(page.xref, "Annots", "[" + " ".join(f"{x} 0 R" for x in rest) + "]")
+        page = doc.reload_page(page)
+    moved = ~page.remove_rotation()
+    if notes:
+        _turn_notes(doc, notes, moved)
+        rest = [x for x, _, _ in page.annot_xrefs()]
+        doc.xref_set_key(page.xref, "Annots", "[" + " ".join(f"{x} 0 R" for x in rest + notes) + "]")
+        page = doc.reload_page(page)
     box = " ".join(f"{v:g}" for v in page.mediabox)
     doc.xref_set_key(page.xref, "CropBox", f"[{box}]")  # or one inherited from the document applies
+
+
+def _numbers(text):
+    return [float(n) for n in re.findall(r"[-+]?(?:\d+\.?\d*|\.\d+)", text)]
+
+
+def _turn_notes(doc, notes, moved):
+    """Move notes and marks the way the page content was moved, together with how they look."""
+    turn = pymupdf.Matrix(moved.a, moved.b, moved.c, moved.d, 0, 0)
+    looks = set()
+    for xref in notes:
+        for key in ("QuadPoints", "L", "Vertices", "CL", "InkList"):
+            kind, value = doc.xref_get_key(xref, key)
+            if kind == "array":
+                parts = re.findall(r"\[([^\[\]]*)\]", value)
+                new = []
+                for part in parts:
+                    n = _numbers(part)
+                    new.append("[" + " ".join(f"{v:g}" for p in zip(n[::2], n[1::2]) for v in pymupdf.Point(p) * moved) + "]")
+                doc.xref_set_key(xref, key, f"[{' '.join(new)}]" if key == "InkList" else new[0])
+        x0, y0, x1, y1 = _numbers(doc.xref_get_key(xref, "Rect")[1])
+        flags = doc.xref_get_key(xref, "F")
+        if flags[0] == "int" and int(flags[1]) & 16:  # always drawn upright, hanging from its top left corner
+            corner = pymupdf.Point(min(x0, x1), max(y0, y1)) * moved
+            new = (corner.x, corner.y - abs(y1 - y0), corner.x + abs(x1 - x0), corner.y)
+        else:
+            a, b = pymupdf.Point(x0, y0) * moved, pymupdf.Point(x1, y1) * moved
+            new = (min(a.x, b.x), min(a.y, b.y), max(a.x, b.x), max(a.y, b.y))
+            kind, look = doc.xref_get_key(xref, "AP/N")
+            if kind == "xref" and look not in looks:
+                looks.add(look)
+                look = int(look.split()[0])
+                kind, old = doc.xref_get_key(look, "Matrix")
+                old = pymupdf.Matrix(*_numbers(old)) if kind == "array" else pymupdf.Matrix(1, 1)
+                doc.xref_set_key(look, "Matrix", "[" + " ".join(f"{v:g}" for v in old * turn) + "]")
+        doc.xref_set_key(xref, "Rect", "[" + " ".join(f"{v:g}" for v in new) + "]")
+
+
+def _delete_fields(doc, page, box=None):
+    """Delete the page's form fields, or those touching box, with any answer no page shows any more."""
+    widget = page.first_widget
+    while widget:
+        if box is not None and not widget.rect.intersects(box):
+            widget = widget.next
+            continue
+        kind, parent = doc.xref_get_key(widget.xref, "Parent")
+        widget = page.delete_widget(widget)
+        for _ in range(50):  # a damaged file could loop
+            if kind != "xref":
+                break
+            xref = int(parent.split()[0])
+            left = doc.xref_get_key(xref, "Kids")
+            if left[0] == "array" and re.search(r"\d+ 0 R", left[1]):
+                break
+            above = doc.xref_get_key(xref, "Parent")
+            holder, key = (int(above[1].split()[0]), "Kids") if above[0] == "xref" else (doc.pdf_catalog(), "AcroForm/Fields")
+            listed = doc.xref_get_key(holder, key)
+            if listed[0] == "xref":
+                holder = int(listed[1].split()[0])
+                fields = doc.xref_object(holder, compressed=True)
+                doc.update_object(holder, re.sub(rf"\b{xref} 0 R", "", fields))
+            elif listed[0] == "array":
+                doc.xref_set_key(holder, key, re.sub(rf"\b{xref} 0 R", "", listed[1]))
+            doc.update_object(xref, "<<>>")
+            kind, parent = above
 
 
 def _load(data, password):
@@ -734,6 +1083,14 @@ def _listed(doc, number):
     return {item[0] for item in doc.get_page_images(number) + doc.get_page_xobjects(number)}
 
 
+def _unlist(doc, pages, lost):
+    """Some files list every picture for every page, which would keep removed ones in the file."""
+    for i in pages:
+        both = _listed(doc, i) & lost
+        if both and both - {im["xref"] for im in doc[i].get_image_info(xrefs=True)}:
+            doc[i].clean_contents()
+
+
 def _arrange(doc, order):
     """Keep only the pages in order, in that order.
 
@@ -745,10 +1102,7 @@ def _arrange(doc, order):
     gone = [i for i in range(doc.page_count) if i not in set(order)]
     if gone:
         lost = set().union(*(_listed(doc, i) for i in gone))
-        for i in set(order):
-            # Some files list every picture for every page, which would keep deleted ones in the file.
-            if _listed(doc, i) & lost - {im["xref"] for im in doc[i].get_image_info(xrefs=True)}:
-                doc[i].clean_contents()
+        _unlist(doc, set(order), lost)
         marks = doc.get_toc(simple=False)
         kept, level = [], 0
         for mark in marks:
@@ -760,9 +1114,7 @@ def _arrange(doc, order):
         refs = {}
         for i in reversed(gone):
             page = doc[i]
-            widget = page.first_widget
-            while widget:
-                widget = page.delete_widget(widget)
+            _delete_fields(doc, page)
             refs[f"{page.xref} 0 R"] = page.xref
             page = None
             doc.delete_page(i)

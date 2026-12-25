@@ -268,3 +268,41 @@ def test_deleted_image_is_gone_even_if_listed_for_every_page(tmp_path, inherited
     widths = [out.xref_get_key(x, "Width")[1] for x in range(1, out.xref_length())
               if out.xref_get_key(x, "Subtype")[1] == "/Image"]
     assert widths == ["70"]
+
+
+@pytest.mark.parametrize("angle", [90, 180, 270])
+def test_every_kind_of_mark_survives_a_sideways_page(tmp_path, angle):
+    doc = pymupdf.open()
+    page = doc.new_page()
+    page.insert_text((72, 100), "sideways words")
+    page.add_highlight_annot((72, 90, 120, 105))
+    page.add_underline_annot((122, 90, 160, 105))
+    page.add_line_annot((50, 200), (150, 260))
+    page.add_polygon_annot([(200, 200), (260, 210), (230, 260)])
+    page.add_ink_annot([[(300, 200), (320, 240), (360, 210)], [(300, 260), (350, 270)]])
+    page.add_rect_annot((50, 300, 120, 340))
+    page.add_freetext_annot((50, 400, 200, 440), "typed note")
+    page.add_stamp_annot((300, 400, 450, 450))
+    page.set_rotation(angle)
+    doc.save(tmp_path / "m.pdf")
+    want = pymupdf.open(tmp_path / "m.pdf")[0].get_pixmap()
+    ed = Editor(tmp_path / "m.pdf")
+    ed.save(tmp_path / "o.pdf")
+    got = pymupdf.open(tmp_path / "o.pdf")[0].get_pixmap()
+    assert ed.doc[0].rotation == 0 and (got.width, got.height) == (want.width, want.height)
+    got.save(tmp_path / "got.png"), want.save(tmp_path / "want.png")
+    assert sum(abs(a - b) > 60 for a, b in zip(got.samples, want.samples)) < 0.001 * len(want.samples), tmp_path
+    assert len(list(ed.doc[0].annots())) == 8
+
+
+def test_comment_on_a_sideways_page_stays_beside_its_words(tmp_path):
+    doc = pymupdf.open()
+    page = doc.new_page()
+    page.insert_text((72, 100), "word")
+    page.add_text_annot((72, 100), "note")
+    page.set_rotation(90)
+    doc.save(tmp_path / "m.pdf")
+    page = Editor(tmp_path / "m.pdf").doc[0]
+    note, word = next(page.annots()), page.get_text("words")[0]
+    corner = note.rect.tl
+    assert note.info["content"] == "note" and abs(corner - pymupdf.Rect(word[:4]).tl) < 25

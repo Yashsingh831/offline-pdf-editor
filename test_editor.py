@@ -332,3 +332,20 @@ def test_deleting_an_amount_removes_its_sign(tmp_path):
     ed = Editor(tmp_path / "r.pdf")
     ed.replace(0, [(ed.units(0)[0], "")])
     assert ed.doc[0].get_text().strip() == "" and len(ed.doc[0].get_drawings()) == 2
+
+
+@pytest.mark.parametrize("gone", ["QZW", "Q", " ", "ab"])
+def test_removing_letters_does_not_move_the_rest(gone):
+    """PyMuPDF 2.0 to 2.3 slide the rest of the line left, so requirements.txt pins an older version."""
+    page = pymupdf.open().new_page()
+    page.insert_text((72, 100), "ab QZW cd", fontsize=10)
+
+    def letters():
+        return [(c["c"], c["bbox"], c["origin"][0]) for b in page.get_text("rawdict")["blocks"]
+                for line in b["lines"] for s in line["spans"] for c in s["chars"]]
+    end = letters()[-1][2]
+    for c, box, _ in letters():
+        if c in gone:
+            page.add_redact_annot(pymupdf.Rect(box) + (1, 5, -1, -5), cross_out=False)
+    page.apply_redactions(images=0, graphics=0, text=0)
+    assert letters()[-1][0] == "d" and abs(letters()[-1][2] - end) < 0.1

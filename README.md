@@ -13,6 +13,9 @@ A small, free Windows app for changing text in PDF files. It works offline, and 
 - **Add text:** click an empty spot and type.
 - **Form fields:** fill in text boxes, tick boxes and drop-downs.
 - **Pages:** combine PDFs, and reorder, rotate, delete or extract pages.
+- **Highlight and comment:** drag across text to highlight it, or click to leave a comment. Click one to change or remove it.
+- **Pictures:** place a picture or an image of your signature.
+- **Black out:** drag a box over private details. The text and picture parts under it are removed from the copy, not just covered.
 - **Passwords:** open protected files with the password. The copy keeps the same protection.
 - **Totals:** when a number changes, it offers to update the sums that depend on it. Nothing changes without your yes.
 - **Scans:** reads scanned pages with the text recognition built into Windows, so words in a picture can be changed too.
@@ -28,6 +31,7 @@ Only change documents you have the right to change.
 - If the PDF's font cannot be reused, the closest one is used.
 - Edits on scans are approximate. Handwriting is not supported.
 - It cannot write Indian scripts, Arabic or Hebrew.
+- Black out works on one place at a time. It warns when it finds the same words elsewhere in the file, but it cannot read words inside pictures or attached files. Check the copy before you share it.
 - Totals are checked one page at a time.
 - Editing a digitally signed PDF makes the signature invalid in the copy.
 

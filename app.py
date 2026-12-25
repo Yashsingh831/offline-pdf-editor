@@ -11,14 +11,19 @@ from tkinter import filedialog, messagebox, simpledialog, ttk
 import pymupdf
 
 import totals
-from editor import Editor, Field, NeedsPassword, Paragraph, PdfError
+from editor import Editor, Field, Mark, NeedsPassword, Paragraph, PdfError
 
 MARGIN = 12
 HINTS = {
     "edit": "Click any text to change it. Enter applies, Esc cancels.",
     "paragraph": "Click a paragraph to rewrite it. Ctrl+Enter applies, Esc cancels.",
     "add": "Click an empty spot to add text there. Enter applies, Esc cancels.",
+    "highlight": "Drag across text to highlight it. Click a highlight to remove it.",
+    "comment": "Click where the comment belongs, or click a comment to change it. Ctrl+Enter applies, empty deletes.",
+    "picture": "Click to place a picture or an image of your signature, or drag a box for its size.",
+    "black": "Drag a box over private details. What is under it is removed from your copy, not just covered.",
 }
+DRAGGED = ("highlight", "picture", "black")
 
 
 class App:
@@ -34,6 +39,7 @@ class App:
         self.commit = None  # applies what is in the box
         self.thumbs = {}  # page number: its small picture in the page list
         self.drag = None  # (where the press began, are pages being dragged)
+        self.start = None  # where a drag on the page began
         self.mode = tk.StringVar(value="edit")
         self.status = tk.StringVar(value="Open a PDF to start.")
         self._build()
@@ -49,23 +55,31 @@ class App:
         bar.pack(fill="x")
         self.buttons = {}
 
-        def button(name, text, command, width=None):
+        tools = ttk.Frame(root, padding=(6, 0, 6, 6))
+        tools.pack(fill="x")
+
+        def button(name, text, command, width=None, bar=bar):
             self.buttons[name] = ttk.Button(bar, text=text, command=command, width=width)
             self.buttons[name].pack(side="left", padx=2)
 
-        def gap():
+        def gap(bar=bar):
             ttk.Separator(bar, orient="vertical").pack(side="left", fill="y", padx=8)
 
         button("open", "Open", self.open)
         button("undo", "Undo", self.undo)
         button("save", "Save copy", self.save)
         gap()
-        for value, text in [("edit", "Edit text"), ("paragraph", "Paragraph"), ("add", "Add text")]:
+        for tool in [("edit", "Edit text"), ("paragraph", "Paragraph"), ("add", "Add text"), None,
+                            ("highlight", "Highlight"), ("comment", "Comment"), ("picture", "Picture"),
+                            ("black", "Black out"), None]:
+            if tool is None:
+                gap(tools)
+                continue
+            value, text = tool
             self.buttons[value] = ttk.Radiobutton(
-                bar, text=text, value=value, variable=self.mode, command=self._mode_changed, style="Toolbutton")
+                tools, text=text, value=value, variable=self.mode, command=self._mode_changed, style="Toolbutton")
             self.buttons[value].pack(side="left", padx=2)
-        button("scan", "Read this scan", self.read_scan)
-        gap()
+        button("scan", "Read this scan", self.read_scan, bar=tools)
         button("back", "<", lambda: self.turn(-1), 3)
         self.place = ttk.Label(bar, width=10, anchor="center")
         self.place.pack(side="left")
@@ -90,6 +104,8 @@ class App:
 
         c.bind("<Motion>", self._hover)
         c.bind("<Button-1>", self._click)
+        c.bind("<B1-Motion>", self._pull)
+        c.bind("<ButtonRelease-1>", self._release)
         c.bind("<MouseWheel>", lambda e: c.yview_scroll(-e.delta // 120 * 2, "units"))
         c.bind("<Shift-MouseWheel>", lambda e: c.xview_scroll(-e.delta // 120 * 2, "units"))
         c.bind("<Control-MouseWheel>", lambda e: self.set_zoom(self.zoom * (1.1 if e.delta > 0 else 1 / 1.1)))
@@ -343,11 +359,15 @@ class App:
             self.targets = self.editor.fields(self.page) + self.editor.units(self.page)
         elif self.mode.get() == "paragraph":
             self.targets = self.editor.paragraphs(self.page)
+        elif self.mode.get() == "comment":
+            self.targets = self.editor.marks(self.page, pymupdf.PDF_ANNOT_TEXT)
+        elif self.mode.get() == "highlight":
+            self.targets = self.editor.marks(self.page, pymupdf.PDF_ANNOT_HIGHLIGHT)
         star = "*" if self.editor.dirty else ""
         self.root.title(f"{star}{os.path.basename(self.editor.path)} - PDF Editor")
 
     def _hint(self):
-        if self.editor and self.mode.get() != "add" and not self.targets:
+        if self.editor and self.mode.get() in ("edit", "paragraph") and not self.targets:
             if self.editor.doc[self.page].get_images():
                 self.status.set("This page looks like a scan. Press \"Read this scan\", then use Edit text.")
             else:
@@ -388,7 +408,10 @@ class App:
         target = self._at(self._to_page(event))
         if target is not self.hot:
             self._highlight(target)
-        self.canvas["cursor"] = "crosshair" if self.mode.get() == "add" else "hand2" if target else ""
+            if self.mode.get() == "comment":
+                self.status.set(" ".join(target.text.split()) if target else HINTS["comment"])
+        plain = self.mode.get() in ("edit", "paragraph")
+        self.canvas["cursor"] = "hand2" if target else "" if plain else "crosshair"
 
     def _step(self, by):
         if self.box or not self.targets:
@@ -417,12 +440,65 @@ class App:
                 self._type_box(pymupdf.Rect(point.x, point.y - 7, point.x + 150, point.y + 7), "", 11,
                                lambda text: self.editor.add_text(self.page, point, text))
             return
+        if self.mode.get() in DRAGGED:
+            self.start = self._on_page(event)
+            return
         target = self._at(point)
         if target is not None:
             self._edit(target)
+        elif self.mode.get() == "comment" and point in self.editor.doc[self.page].rect:
+            self._type_box(pymupdf.Rect(point.x, point.y, point.x + 200, point.y + 30), "", 11,
+                           lambda text: self.editor.add_comment(self.page, point, text) or "", many=True)
+
+    def _on_page(self, event):
+        """The point under the pointer, or the nearest one on the page."""
+        point, page = self._to_page(event), self.editor.doc[self.page].rect
+        return pymupdf.Point(min(max(point.x, 0), page.x1), min(max(point.y, 0), page.y1))
+
+    def _pull(self, event):
+        """Show what a drag on the page covers."""
+        if self.start is None:
+            return
+        end = self._on_page(event)
+        self.canvas.delete("pull")
+        boxes = self.editor.selection(self.page, self.start, end) if self.mode.get() == "highlight" else []
+        for box in boxes or [pymupdf.Rect(self.start, end).normalize()]:
+            self.canvas.create_rectangle(*self._to_canvas(box), outline="#0067c0", width=2, tags="pull")
+
+    def _release(self, event):
+        self.canvas.delete("pull")
+        start, self.start = self.start, None
+        if start is None:
+            return
+        end = self._on_page(event)
+        box, mode = pymupdf.Rect(start, end).normalize(), self.mode.get()
+        moved = max(box.width, box.height) * self.zoom * self.scale > 5
+        if mode == "picture":
+            path = filedialog.askopenfilename(parent=self.root, title="Choose a picture", filetypes=[
+                ("Pictures", "*.png *.jpg *.jpeg *.bmp *.gif *.tif *.tiff"), ("All files", "*.*")])
+            if path:
+                self._apply(lambda: self.editor.add_picture(self.page, path, box) or "")
+        elif mode == "highlight":
+            if moved:
+                self._apply(lambda: self.editor.highlight(self.page, start, end) or "")
+            elif self._at(end):
+                self._edit(self._at(end))
+        elif moved:
+            notes = []
+            if self._apply(lambda: notes.append(self.editor.black_out(self.page, box)) or
+                           "Blacked out. Press Undo to go back. Your original file still has the details."):
+                if notes[0]:
+                    messagebox.showwarning("PDF Editor", notes[0], parent=self.root)
 
     def _edit(self, target):
-        if isinstance(target, Paragraph):
+        if isinstance(target, Mark):
+            if self.mode.get() == "highlight":
+                self._apply(lambda: self.editor.remove_highlight(self.page, target.xref) or "")
+            else:
+                r = target.rect
+                self._type_box(pymupdf.Rect(r.x0, r.y0, r.x0 + 200, r.y0 + 30), target.text, 11,
+                               lambda text: self.editor.set_comment(self.page, target.xref, text) or "", many=True)
+        elif isinstance(target, Paragraph):
             self._type_box(target.rect, target.text, target.units[0].size,
                            lambda text: self.editor.rewrite(self.page, target, text), many=True)
         elif isinstance(target, Field):
@@ -493,6 +569,7 @@ class App:
             box.insert("1.0", text)
             box.bind("<Control-Return>", lambda e: (self.finish(), "break")[1])
             height = max(y1 - y0 + 60, 100)
+            x0 = max(MARGIN, min(x0, self.canvas.canvasx(self.canvas.winfo_width()) - width))  # keep it in view
             read = lambda: box.get("1.0", "end-1c")
         else:
             if choices:
@@ -679,11 +756,18 @@ def selftest(folder):
         kept = Editor(copy, "test").doc
         assert kept.page_count == 1 and "Second page" in kept[0].get_text() and pymupdf.open(copy).needs_pass
         lines.append("pages ok")
+        marked = Editor(source)
+        marked.black_out(0, pymupdf.Rect(60, 85, 200, 106))
+        marked.add_comment(0, pymupdf.Point(300, 300), "Checked")
+        marked.save(copy)
+        page = Editor(copy).doc[0]
+        assert page.get_pixmap().pixel(100, 95) == (0, 0, 0) and page.first_annot.info["content"] == "Checked"
+        lines.append("marks ok")
     except Exception as e:
         lines.append(f"FAILED {type(e).__name__}: {e}")
     with open(os.path.join(folder, "selftest.txt"), "w") as f:
         f.write("\n".join(lines))
-    return 0 if lines[-1] == "pages ok" else 1
+    return 0 if lines[-1] == "marks ok" else 1
 
 
 def main():
